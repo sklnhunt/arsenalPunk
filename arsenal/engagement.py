@@ -57,12 +57,20 @@ class Engagement:
     def active_ok(self) -> bool:
         return bool(self.profile.get("active_traffic", True))
 
+    # Their IP-literal outputs come from resolving in-scope hosts ourselves,
+    # so those IPs count as in-scope even when scope.yaml defines no CIDRs.
+    _IP_DERIVED_TOOLS = ("dnsx", "naabu")
+
     def ingest(self, tool: str, outfile: Path, scope_filter: bool = True):
         """Parse a tool's output and store in-scope assets. Returns (kept, dropped)."""
         from . import parsers
         kept = dropped = 0
-        for kind, value, data in parsers.parse(tool, Path(outfile)):
-            check = value
+        tuples = parsers.parse(tool, Path(outfile))
+        if tool in self._IP_DERIVED_TOOLS:
+            for kind, value, data in tuples:
+                if kind in ("ip", "port"):
+                    self.scope.register_ip((data or {}).get("ip") or value)
+        for kind, value, data in tuples:
             if kind in ("url", "live", "resolved", "subdomain", "ip", "port"):
                 if scope_filter and not self.scope.allows(value):
                     dropped += 1

@@ -96,11 +96,18 @@ def xnlink(path: Path):
 
 
 def trufflehog(path: Path):
+    """Yield secret locations — detector + source reference, never the raw
+    value. Raw bytes stay in the tool's own output for manual review, so
+    reports and the store stay safe to share with the client."""
     for obj in _json_lines(path):
         det = obj.get("DetectorName") or obj.get("detector_name")
-        if det:
-            src = (obj.get("SourceMetadata") or {})
-            yield ("secret", f"{det}:{obj.get('Raw','')[:12]}", {"detector": det, "meta": src})
+        if not det:
+            continue
+        src = ((obj.get("SourceMetadata") or {}).get("data")) or {}
+        git = src.get("Git") or {}
+        where = git.get("repository") or src.get("SourceName") or "unknown source"
+        loc = f" @ {git['path']}" if git.get("path") else ""
+        yield ("secret", f"{det} in {where}{loc}", {"detector": det, "meta": src})
 
 
 def arjun(path: Path):

@@ -35,7 +35,7 @@ in_scope:
   domains:
     - {domain}
     - "*.{domain}"
-  cidrs: {cidrs}
+  cidrs: {cidrs}      # bare IPs are OUT of scope unless listed here (or resolved from in-scope domains)
 
 out_of_scope:
   domains: []          # e.g. status.{domain}, third-party SaaS

@@ -49,7 +49,8 @@ def build_markdown(eng) -> str:
     if secs:
         L += ["", "## Secrets (review manually)", ""]
         for r in secs[:100]:
-            L.append(f"- {r['data'].get('detector','?')} — {r['value']}")
+            # value = detector + where it lives, never the secret itself
+            L.append(f"- {r['value']}")
     L += ["", "---", "_Every tool invocation is logged in activity.log._"]
     return "\n".join(L)
 

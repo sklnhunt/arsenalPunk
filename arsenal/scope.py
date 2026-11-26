@@ -16,6 +16,10 @@ class Scope:
         out_of_scope:
           domains: ["status.acme.com", "*.vendor.com"]
           cidrs:   []
+
+    IPs are opt-in: a bare IP (e.g. an IP-literal URL harvested from archives)
+    is in scope only when covered by in_scope.cidrs, or when it was resolved
+    from an in-scope domain during this engagement (see register_ip()).
     """
 
     def __init__(self, scope_cfg: dict):
@@ -28,6 +32,8 @@ class Scope:
         self.out_domains = list(out.get("domains") or [])
         self.in_cidrs = [ipaddress.ip_network(c, strict=False) for c in (ins.get("cidrs") or [])]
         self.out_cidrs = [ipaddress.ip_network(c, strict=False) for c in (out.get("cidrs") or [])]
+        # IPs the pipeline resolved from in-scope domains during this engagement
+        self.known_ips: set = set()
 
     @staticmethod
     def _host_of(value: str) -> str:
@@ -51,6 +57,14 @@ class Scope:
         except ValueError:
             return None
 
+    def register_ip(self, value: str):
+        """Trust an IP the pipeline resolved from an in-scope domain itself
+        (dnsx A-records, naabu host resolutions). No-op for non-IPs."""
+        try:
+            self.known_ips.add(ipaddress.ip_address(value.strip()))
+        except ValueError:
+            pass
+
     def allows(self, value: str) -> bool:
         """True if value (host, IP, or URL) is in scope and not excluded."""
         host = self._host_of(value)
@@ -63,8 +77,10 @@ class Scope:
                 return False
             if any(ip in c for c in self.in_cidrs):
                 return True
-            # an IP with no CIDR rules: only allow if there are no in_cidrs defined
-            return not self.in_cidrs
+            # Bare IPs are opt-in: in scope only when covered by in_scope.cidrs
+            # or resolved from an in-scope domain this run. Harvested
+            # IP-literal URLs are NOT scope.
+            return ip in self.known_ips
         else:
             if any(self._match_domain(host, p) for p in self.out_domains):
                 return False
