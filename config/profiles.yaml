@@ -1,0 +1,35 @@
+# Speed/aggression profiles. Selected with --profile on any stage.
+# active_traffic=false makes a profile skip every tool marked sends_traffic
+# in the *scan/discover* sense (nuclei, ffuf, dalfox, etc.). Passive stays on.
+
+quick:
+  rate: 150
+  threads: 40
+  active_traffic: true
+  wordlist: wordlists/OneListForAll/onelistforallmicro.txt
+  katana_depth: 2
+  note: "fast sweep, small wordlist"
+
+standard:
+  rate: 100
+  threads: 25
+  active_traffic: true
+  wordlist: wordlists/SecLists/Discovery/Web-Content/raft-medium-words.txt
+  katana_depth: 4
+  note: "default balanced run"
+
+deep:
+  rate: 80
+  threads: 20
+  active_traffic: true
+  wordlist: wordlists/SecLists/Discovery/Web-Content/raft-large-words.txt
+  katana_depth: 5
+  note: "all tools, large wordlist, slower"
+
+stealth:
+  rate: 15
+  threads: 5
+  active_traffic: false
+  wordlist: wordlists/OneListForAll/onelistforallmicro.txt
+  katana_depth: 2
+  note: "passive + light active only; no scanners/fuzzers"

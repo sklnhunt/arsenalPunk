@@ -1,0 +1,82 @@
+"""Scope enforcement. Nothing gets scanned unless it passes these checks."""
+from __future__ import annotations
+import ipaddress
+import re
+from urllib.parse import urlparse
+
+
+class Scope:
+    """Decides whether a host / IP / URL is in scope for an engagement.
+
+    scope.yaml shape:
+        domain: acme.com
+        in_scope:
+          domains: ["acme.com", "*.acme.com"]
+          cidrs:   ["203.0.113.0/24"]
+        out_of_scope:
+          domains: ["status.acme.com", "*.vendor.com"]
+          cidrs:   []
+    """
+
+    def __init__(self, scope_cfg: dict):
+        ins = (scope_cfg.get("in_scope") or {})
+        out = (scope_cfg.get("out_of_scope") or {})
+        root = scope_cfg.get("domain")
+        self.in_domains = list(ins.get("domains") or [])
+        if root and not self.in_domains:
+            self.in_domains = [root, f"*.{root}"]
+        self.out_domains = list(out.get("domains") or [])
+        self.in_cidrs = [ipaddress.ip_network(c, strict=False) for c in (ins.get("cidrs") or [])]
+        self.out_cidrs = [ipaddress.ip_network(c, strict=False) for c in (out.get("cidrs") or [])]
+
+    @staticmethod
+    def _host_of(value: str) -> str:
+        v = value.strip()
+        if "://" in v:
+            return (urlparse(v).hostname or "").lower()
+        # strip any :port
+        return v.split("/")[0].split(":")[0].lower()
+
+    @staticmethod
+    def _match_domain(host: str, pattern: str) -> bool:
+        pattern = pattern.lower().strip()
+        if pattern.startswith("*."):
+            base = pattern[2:]
+            return host == base or host.endswith("." + base)
+        return host == pattern
+
+    def _is_ip(self, host: str):
+        try:
+            return ipaddress.ip_address(host)
+        except ValueError:
+            return None
+
+    def allows(self, value: str) -> bool:
+        """True if value (host, IP, or URL) is in scope and not excluded."""
+        host = self._host_of(value)
+        if not host:
+            return False
+        ip = self._is_ip(host)
+        # explicit exclusions win
+        if ip is not None:
+            if any(ip in c for c in self.out_cidrs):
+                return False
+            if any(ip in c for c in self.in_cidrs):
+                return True
+            # an IP with no CIDR rules: only allow if there are no in_cidrs defined
+            return not self.in_cidrs
+        else:
+            if any(self._match_domain(host, p) for p in self.out_domains):
+                return False
+            return any(self._match_domain(host, p) for p in self.in_domains)
+
+    def filter(self, values):
+        """Split an iterable into (in_scope, out_of_scope) lists, order preserved, deduped."""
+        seen, keep, drop = set(), [], []
+        for v in values:
+            v = v.strip()
+            if not v or v in seen:
+                continue
+            seen.add(v)
+            (keep if self.allows(v) else drop).append(v)
+        return keep, drop

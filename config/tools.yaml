@@ -1,0 +1,176 @@
+# Tool command templates for arsenal.
+# Each tool: `bin` (checked by `arsenal doctor`) and one or more `commands`.
+# Placeholders substituted at run time:
+#   {domain} {target} {infile} {outfile} {outdir} {rate} {threads}
+#   {wordlist} {resolvers} {ports} {scope_regex}
+# `sends_traffic: true` marks a tool that touches the target directly; these are
+# gated by the active-traffic profile flag so `stealth` can skip them.
+# `aggregates` groups tools whose results are merged+deduped into one dataset.
+
+asnmap:
+  bin: asnmap
+  aggregates: asn
+  commands:
+    - "asnmap -d {domain} -silent -json -o {outfile}"
+
+subfinder:
+  bin: subfinder
+  aggregates: subdomains
+  commands:
+    - "subfinder -d {domain} -all -silent -o {outfile}"
+
+amass:
+  bin: amass
+  aggregates: subdomains
+  commands:
+    - "amass enum -passive -d {domain} -silent -o {outfile}"
+
+alterx:
+  bin: alterx
+  aggregates: subdomains
+  # expands permutations from known subs; resolved by puredns
+  commands:
+    - "alterx -l {infile} -silent -o {outfile}"
+
+puredns:
+  bin: puredns
+  aggregates: resolved
+  sends_traffic: true   # DNS resolution against resolvers, not the target web app
+  commands:
+    - "puredns resolve {infile} -r {resolvers} -q --write {outfile}"
+
+dnsx:
+  bin: dnsx
+  aggregates: resolved
+  commands:
+    - "dnsx -l {infile} -silent -a -aaaa -cname -resp -json -o {outfile}"
+
+naabu:
+  bin: naabu
+  aggregates: ports
+  sends_traffic: true
+  commands:
+    - "naabu -l {infile} -top-ports 1000 -exclude-cdn -rate {rate} -silent -json -o {outfile}"
+
+nmap:
+  bin: nmap
+  aggregates: services
+  sends_traffic: true
+  # driven per-host by the active stage from naabu results
+  commands:
+    - "nmap -sV -sC -Pn -oX {outfile} {target}"
+
+httpx:
+  bin: httpx
+  aggregates: live
+  sends_traffic: true
+  commands:
+    - "httpx -l {infile} -td -title -sc -cl -favicon -tls-grab -cdn -fr -json -o {outfile}"
+
+gau:
+  bin: gau
+  aggregates: urls
+  commands:
+    - "gau --threads {threads} --o {outfile} {domain}"
+
+waymore:
+  bin: waymore
+  aggregates: urls
+  commands:
+    - "waymore -i {domain} -mode U -oU {outfile}"
+
+urlfinder:
+  bin: urlfinder
+  aggregates: urls
+  commands:
+    - "urlfinder -d {domain} -silent -o {outfile}"
+
+katana:
+  bin: katana
+  aggregates: urls
+  sends_traffic: true
+  commands:
+    - "katana -list {infile} -jc -jsl -headless -d 4 -kf all -rl {rate} -silent -o {outfile}"
+
+jsluice:
+  bin: jsluice
+  aggregates: js
+  # run over collected JS URLs; emits urls+secrets as json lines
+  commands:
+    - "jsluice urls -I {infile} > {outfile}"
+
+xnLinkFinder:
+  bin: xnLinkFinder
+  aggregates: js
+  commands:
+    - "xnLinkFinder -i {infile} -o {outfile} -sf {domain}"
+
+trufflehog:
+  bin: trufflehog
+  aggregates: secrets
+  # github org scan; {target} = org name, set in scope.yaml github_org
+  commands:
+    - "trufflehog github --org={target} --json > {outfile}"
+
+ffuf:
+  bin: ffuf
+  aggregates: content
+  sends_traffic: true
+  commands:
+    - "ffuf -u {target}/FUZZ -w {wordlist} -ac -mc all -fc 404 -rate {rate} -t {threads} -of json -o {outfile} -s"
+
+feroxbuster:
+  bin: feroxbuster
+  aggregates: content
+  sends_traffic: true
+  commands:
+    - "feroxbuster -u {target} -w {wordlist} --rate-limit {rate} -t {threads} --json -o {outfile} -q"
+
+arjun:
+  bin: arjun
+  aggregates: params
+  sends_traffic: true
+  commands:
+    - "arjun -u {target} -oJ {outfile} -t {threads}"
+
+wafw00f:
+  bin: wafw00f
+  aggregates: waf
+  sends_traffic: true
+  commands:
+    - "wafw00f {target} -o {outfile} -f json"
+
+tlsx:
+  bin: tlsx
+  aggregates: tls
+  sends_traffic: true
+  commands:
+    - "tlsx -l {infile} -silent -json -cipher -tls-version -expired -self-signed -mismatched -o {outfile}"
+
+graphw00f:
+  bin: graphw00f
+  aggregates: graphql
+  sends_traffic: true
+  commands:
+    - "graphw00f -d -f -t {target} -o {outfile}"
+
+wpscan:
+  bin: wpscan
+  aggregates: wordpress
+  sends_traffic: true
+  commands:
+    - "wpscan --url {target} --format json -o {outfile} --random-user-agent"
+
+nuclei:
+  bin: nuclei
+  aggregates: vulns
+  sends_traffic: true
+  commands:
+    - "nuclei -l {infile} -as -rl {rate} -severity low,medium,high,critical -j -o {outfile} -silent"
+
+dalfox:
+  bin: dalfox
+  aggregates: xss
+  sends_traffic: true
+  commands:
+    - "dalfox file {infile} --format json -o {outfile} --silence"

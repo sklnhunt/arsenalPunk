@@ -1,0 +1,80 @@
+"""Per-engagement context tying together config, scope, store and runner."""
+from __future__ import annotations
+from pathlib import Path
+from . import config
+from .scope import Scope
+from .store import Store
+from .runner import Runner
+
+
+class Engagement:
+    def __init__(self, name: str, profile: str = "standard", dry_run: bool = False):
+        self.name = name
+        self.dir = config.engagement_dir(name)
+        self.scope_cfg = config.load_scope(name)
+        self.scope = Scope(self.scope_cfg)
+        self.tools = config.load_tools()
+        profiles = config.load_profiles()
+        if profile not in profiles:
+            raise ValueError(f"unknown profile '{profile}' (have: {', '.join(profiles)})")
+        self.profile_name = profile
+        self.profile = profiles[profile]
+        self.store = Store(self.dir / "assets.db")
+        self.runner = Runner(self.dir, dry_run=dry_run)
+        for sub in ("recon", "scans", "evidence", "loot"):
+            (self.dir / sub).mkdir(parents=True, exist_ok=True)
+
+    # ---- helpers ----
+    def out(self, *parts) -> Path:
+        p = self.dir / "recon"
+        p.mkdir(exist_ok=True)
+        return p.joinpath(*parts)
+
+    def resolvers(self) -> str:
+        r = self.scope_cfg.get("resolvers")
+        return str(config.resolve_path(r)) if r else str(
+            config.resolve_path("wordlists/dns/resolvers-trusted.txt"))
+
+    def wordlist(self) -> str:
+        wl = self.scope_cfg.get("wordlist") or self.profile.get("wordlist")
+        return str(config.resolve_path(wl))
+
+    def subs(self, extra: dict | None = None) -> dict:
+        base = {
+            "domain": self.scope_cfg.get("domain", ""),
+            "rate": str(min(self.profile["rate"], self.scope_cfg.get("rate_limit", 10_000))),
+            "threads": str(self.profile["threads"]),
+            "resolvers": self.resolvers(),
+            "wordlist": self.wordlist(),
+        }
+        if extra:
+            base.update(extra)
+        return base
+
+    def ai_allowed(self) -> bool:
+        return bool((self.scope_cfg.get("ai") or {}).get("allowed"))
+
+    def active_ok(self) -> bool:
+        return bool(self.profile.get("active_traffic", True))
+
+    def ingest(self, tool: str, outfile: Path, scope_filter: bool = True):
+        """Parse a tool's output and store in-scope assets. Returns (kept, dropped)."""
+        from . import parsers
+        kept = dropped = 0
+        for kind, value, data in parsers.parse(tool, Path(outfile)):
+            check = value
+            if kind in ("url", "live", "resolved", "subdomain", "ip", "port"):
+                if scope_filter and not self.scope.allows(value):
+                    dropped += 1
+                    self._drop(kind, value, tool)
+                    continue
+            self.store.add(kind, value, tool, data)
+            kept += 1
+        return kept, dropped
+
+    def _drop(self, kind, value, tool):
+        with open(self.dir / "out_of_scope.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{tool}\t{kind}\t{value}\n")
+
+    def close(self):
+        self.store.close()

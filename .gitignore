@@ -1,0 +1,19 @@
+# Third-party tool repos and fetched binaries — never versioned
+ARTEX/
+commix/
+graphw00f/
+jwt_tool/
+massdns/
+phpggc/
+testssl.sh/
+wordlists/
+*.jar
+*.tar.gz
+
+# Build artifacts + backups
+*.egg-info/
+__pycache__/
+*.pyc
+arsenal.bak-*/
+
+# Engagement data lives in ~/engagements (outside this repo)
