@@ -1,6 +1,9 @@
 # Speed/aggression profiles. Selected with --profile on any stage.
 # active_traffic=false makes a profile skip every tool marked sends_traffic
 # in the *scan/discover* sense (nuclei, ffuf, dalfox, etc.). Passive stays on.
+# fuzz_depth: how deep feroxbuster recurses into directories it finds (ffuf never
+# recurses). Each level multiplies the wordlist by the number of directories found:
+# at depth 4 the quick wordlist did not finish inside feroxbuster's 20-minute limit.
 
 quick:
   rate: 150
@@ -8,6 +11,7 @@ quick:
   active_traffic: true
   wordlist: wordlists/OneListForAll/onelistforallmicro.txt
   katana_depth: 2
+  fuzz_depth: 1
   note: "fast sweep, small wordlist"
 
 standard:
@@ -16,6 +20,7 @@ standard:
   active_traffic: true
   wordlist: wordlists/SecLists/Discovery/Web-Content/raft-medium-words.txt
   katana_depth: 4
+  fuzz_depth: 2
   note: "default balanced run"
 
 deep:
@@ -24,6 +29,7 @@ deep:
   active_traffic: true
   wordlist: wordlists/SecLists/Discovery/Web-Content/raft-large-words.txt
   katana_depth: 5
+  fuzz_depth: 4
   note: "all tools, large wordlist, slower"
 
 stealth:
@@ -32,4 +38,5 @@ stealth:
   active_traffic: false
   wordlist: wordlists/OneListForAll/onelistforallmicro.txt
   katana_depth: 2
+  fuzz_depth: 1
   note: "passive + light active only; no scanners/fuzzers"

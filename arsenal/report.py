@@ -12,8 +12,11 @@ def _sev_order(rows):
 
 def build_markdown(eng) -> str:
     c = eng.store.counts()
+    # the profile the stages were actually run with — not the one this command happened
+    # to be invoked with (`arsenal report` on its own defaults to standard)
+    profile = eng.store.get_meta("profile") or eng.profile_name
     L = [f"# Recon summary — {eng.name}", "",
-         f"_Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · profile: {eng.profile_name}_",
+         f"_Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · profile: {profile}_",
          "", "## Asset counts", ""]
     for kind in ("subdomain", "resolved", "ip", "port", "live", "service", "url", "param",
                  "waf", "secret", "vuln", "xss"):
@@ -46,13 +49,18 @@ def build_markdown(eng) -> str:
             d = r["data"]
             L.append(f"| {d.get('severity','?')} | {d.get('param','?')} | "
                      f"{(d.get('evidence') or '')[:70]} | {r['value'][:200]} |")
-    # candidates
+    # candidates: listed here, not just named. After junk filtering the lists are short
+    # (9 parameterised patterns on the first real target), so the report can carry them.
     cand = candidates(eng)
     if cand:
         L += ["", "## Manual-testing candidates", ""]
         for bucket, items in cand.items():
-            L.append(f"- **{bucket}**: {len(items)} unique endpoint pattern(s) → "
-                     f"`candidates/{bucket}.txt` (every URL: `candidates/{bucket}_all.txt`)")
+            L += [f"### {bucket}: {len(items)} pattern(s)", ""]
+            for u in items[:40]:
+                L.append(f"- `{u}`")
+            if len(items) > 40:
+                L.append(f"- … {len(items) - 40} more in `candidates/{bucket}.txt`")
+            L += ["", f"Every URL per pattern: `candidates/{bucket}_all.txt`", ""]
     # secrets
     secs = eng.store.rows("secret")
     if secs:

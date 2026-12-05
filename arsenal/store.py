@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS stage_runs (
     finished   REAL,
     UNIQUE(stage)
 );
+CREATE TABLE IF NOT EXISTS meta (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL           -- e.g. the profile the stages were last run with
+);
 """
 
 
@@ -35,8 +39,16 @@ class Store:
         self.path = Path(db_path)
         self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA)       # IF NOT EXISTS: adds new tables to older DBs too
         self.db.commit()
+
+    def set_meta(self, key: str, value: str):
+        self.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (key, value))
+        self.db.commit()
+
+    def get_meta(self, key: str):
+        r = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return r["value"] if r else None
 
     def add(self, kind: str, value: str, tool: str, data: dict | None = None):
         now = time.time()

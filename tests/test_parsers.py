@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from urllib.parse import unquote_plus
+from urllib.parse import unquote_plus, urlparse
 
 import yaml
 
@@ -94,6 +94,35 @@ class TestProjectDiscovery(unittest.TestCase):
             ("cidr", "44.224.0.0/11", {"asn": "AS16509", "org": "amazon-02"})])
 
 
+class TestNuclei(unittest.TestCase):
+    """nuclei v3.11.1 `-j`. Fields from a real finding line (IIS short-name template)."""
+
+    @staticmethod
+    def _line(matched):
+        return json.dumps({
+            "template": "http/technologies/iis/iis-shortname-detect.yaml",
+            "template-id": "iis-shortname-detect", "type": "http",
+            "host": "testasp.vulnweb.com", "matched-at": matched, "ip": "44.238.29.244", "port": "80",
+            "scheme": "http", "url": "http://testasp.vulnweb.com/*~1*/a.aspx", "matcher-status": True,
+            "info": {"name": "IIS - Short Name Detect", "author": ["x"], "tags": ["iis", "shortname"],
+                     "severity": "info", "description": "..."},
+        })
+
+    def test_real_finding_line(self):
+        kind, value, data = _parse(parsers.nuclei, self._line("http://testasp.vulnweb.com/*~1*/a.aspx"))[0]
+        self.assertEqual(kind, "vuln")
+        self.assertEqual(value, "IIS - Short Name Detect @ testasp.vulnweb.com")
+        self.assertEqual((data["severity"], data["template"]), ("info", "iis-shortname-detect"))
+        self.assertEqual(data["matched"], "http://testasp.vulnweb.com/*~1*/a.aspx")
+
+    def test_random_probe_paths_do_not_create_new_rows(self):
+        # this template matches on /<random>*~1*/a.aspx: the same finding on every run
+        text = "\n".join(self._line(f"http://testasp.vulnweb.com/{r}*~1*/a.aspx")
+                         for r in ("qewxqvyj", "zz8x", "1ab"))
+        self.assertEqual({v for _, v, _ in _parse(parsers.nuclei, text)},
+                         {"IIS - Short Name Detect @ testasp.vulnweb.com"})
+
+
 class TestHttpx(unittest.TestCase):
     """httpx reports the bare host and host:80 as two URLs; they are one host."""
 
@@ -127,27 +156,58 @@ class TestNmap(unittest.TestCase):
 
 
 class TestContentDiscovery(unittest.TestCase):
-    """ffuf `-of json` and feroxbuster `--json`. These two shapes come from the tools'
-    documented output formats and had NOT yet been compared with a real run when the
-    parsers were written (the discover stage had not run). Re-check them against
-    recon/ffuf_*.json and feroxbuster_*.json from the first real discover run."""
+    """ffuf `-of json` and feroxbuster `--json`. Shapes and noise samples taken from
+    the real discover run on the vulnasp engagement (recon/ffuf_*.json,
+    feroxbuster_*.json). The first feroxbuster parser expected type "result" and read
+    none of the 3,295 lines the tool had written; the tool uses type "response"."""
 
-    def test_ffuf(self):
-        text = ('{"url": "http://target.com/FUZZ", "results": ['
-                '{"input": {"FUZZ": "admin"}, "url": "http://target.com/admin", "status": 200, "length": 1234},'
-                '{"input": {"FUZZ": "login"}, "url": "http://target.com/login", "status": 302, "length": 0}]}')
-        self.assertEqual([(k, v) for k, v, _ in _parse(parsers.ffuf, text)], [
-            ("url", "http://target.com/admin"), ("url", "http://target.com/login")])
+    # (url, status): real hits first, then noise really seen on the test target
+    HITS = [("http://target.com/Login.asp", 200), ("http://target.com/images", 301),
+            ("http://target.com/trace.axd", 403), ("http://target.com/private", 401),
+            ("http://target.com/RandomWord", 404),             # error page echoing the path
+            ("http://target.com/hsqldb%0a", 400),              # malformed wordlist entry
+            ("http://target.com/?q=node/add/", 500),           # query-string entry on a broken root
+            ("http://target.com/trace.axd?id=1", 403),         # same path again, query dropped
+            ("http://target.com/.%2e/.%2e/var/www/html/index.html", 403),   # traversal payload
+            ("http://target.com/../../data/config/microsrv.cfg", 403)]
+    EXPECTED = ["http://target.com/Login.asp", "http://target.com/images",
+                "http://target.com/trace.axd", "http://target.com/private"]
+
+    @staticmethod
+    def _ffuf(*pairs):
+        return json.dumps({"commandline": {}, "config": {}, "time": "x", "results": [
+            {"input": {"FUZZ": "x"}, "url": u, "status": s, "length": 10, "words": 1, "lines": 1}
+            for u, s in pairs]})
+
+    @staticmethod
+    def _ferox(*pairs):
+        lines = [{"type": "configuration", "target_url": "http://target.com/"}]
+        lines += [{"type": "response", "url": u, "original_url": u, "path": urlparse(u).path,
+                   "wildcard": False, "status": s, "method": "GET", "content_length": 10,
+                   "line_count": 1, "word_count": 1, "headers": {}} for u, s in pairs]
+        return "\n".join(json.dumps(o) for o in lines) + "\n"
+
+    def test_ffuf_real_shape(self):
+        rows = _parse(parsers.ffuf, self._ffuf(*self.HITS))
+        self.assertEqual([v for _, v, _ in rows], self.EXPECTED)
+        self.assertEqual([d["status"] for _, _, d in rows], [200, 301, 403, 401])
+
+    def test_feroxbuster_real_shape(self):
+        rows = _parse(parsers.feroxbuster, self._ferox(*self.HITS))
+        self.assertEqual([v for _, v, _ in rows], self.EXPECTED)
 
     def test_ffuf_no_hits(self):
         self.assertEqual(_parse(parsers.ffuf, '{"url": "http://target.com/FUZZ", "results": []}'), [])
 
-    def test_feroxbuster(self):
-        text = ('{"type":"stat","requests":10,"expected":100}\n'
-                '{"type":"result","url":"http://target.com/admin","path":"/admin","status":200,"size":1234}\n'
-                '{"type":"log","message":"done"}\n')
-        self.assertEqual([(k, v) for k, v, _ in _parse(parsers.feroxbuster, text)],
-                         [("url", "http://target.com/admin")])
+    def test_feroxbuster_wildcard_lines_are_skipped(self):
+        line = json.dumps({"type": "response", "url": "http://target.com/anything", "status": 200,
+                           "wildcard": True, "content_length": 1, "word_count": 1, "line_count": 1})
+        self.assertEqual(_parse(parsers.feroxbuster, line), [])
+
+    def test_feroxbuster_partial_output_after_a_timeout(self):
+        # a killed run leaves whole lines plus a broken one behind; the whole lines are read
+        rows = _parse(parsers.feroxbuster, self._ferox(*self.HITS)[:-40])
+        self.assertEqual(sorted({v for _, v, _ in rows}), sorted(self.EXPECTED))
 
 
 class TestDalfox(unittest.TestCase):

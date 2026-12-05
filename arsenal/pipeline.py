@@ -1,6 +1,12 @@
 """The recon/enumeration pipeline. Each stage runs its tools, filters by scope,
 and merges results into the asset store with per-tool provenance."""
 from __future__ import annotations
+import os
+import re
+import signal
+import socket
+import subprocess
+import time
 from pathlib import Path
 
 STAGES = ["passive", "active", "crawl", "discover", "scan"]
@@ -34,15 +40,17 @@ def _warn(tool: str, msg: str):
     _LOG(f"  [yellow]⚠ {tool}: {msg}[/yellow]")
 
 
-def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800):
-    """Run one tool, print progress, and flag failures instead of hiding them."""
+def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800, step=None):
+    """Run one tool, print progress, and flag failures instead of hiding them.
+    `step` labels one command of a tool that needs several (amass: enum, subs)."""
     spec = eng.tools[tool]
     if spec.get("disabled"):
         return None, f"{tool}: skipped ({spec['disabled']})"
     if not eng.runner.have(spec["bin"]):
         return None, f"skip {tool}: {spec['bin']} not found"
     target = extra.get("target")
-    _LOG(f"▶ {tool}{(' → ' + target) if target else ''} …")
+    label = f"{tool} [{step}]" if step else tool
+    _LOG(f"▶ {label}{(' → ' + target) if target else ''} …")
     res = eng.runner.run(tool, template, eng.subs(extra), timeout=timeout)
     if res.get("dry_run"):
         _LOG(f"  [dim](dry-run) {res['cmd']}[/dim]")
@@ -60,7 +68,7 @@ def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800):
         # an exit code that means "found something" is only believable with results
         _warn(tool, f"exit code {res['rc']} with no output after {secs}s")
     elif res.get("rc", 0) != 0:
-        _LOG(f"  [green]✓[/green] {tool} ({secs}s, exit code {res['rc']} = findings)")
+        _LOG(f"  [green]✓[/green] {label} ({secs}s, exit code {res['rc']} = findings)")
     elif out_empty and err_tail:
         # exit 0 but nothing written and something on stderr: likely a silent failure
         _warn(tool, f"no output after {secs}s; stderr → {err_tail}")
@@ -69,7 +77,7 @@ def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800):
         # exit 0 and no stderr — otherwise indistinguishable from a clean run
         _warn(tool, f"exit 0 but wrote no output after {secs}s")
     else:
-        _LOG(f"  [green]✓[/green] {tool} ({secs}s)")
+        _LOG(f"  [green]✓[/green] {label} ({secs}s)")
     return res, None
 
 
@@ -77,15 +85,110 @@ def _cmd(eng, tool: str) -> str:
     return eng.tools[tool]["commands"][0]
 
 
+# ---------------- amass (v5) ----------------
+# The collection engine's API port. amass binds it on every interface, so the engine
+# is not something to leave running unnoticed on a pentest machine.
+AMASS_PORT = 4000
+
+
+def _listening(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _port_owner(port: int):
+    """Pid of the process listening on the port, per `ss` (own processes only)."""
+    out = subprocess.run(["ss", "-ltnp", f"sport = :{port}"],
+                         capture_output=True, text=True, errors="replace").stdout
+    m = re.search(r"pid=(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def _stop_amass(proc, port: int) -> bool:
+    """Stop the engine arsenal started: its whole process group, and whatever is
+    listening on the port in case the engine moved to a session of its own. Nothing
+    is matched by name, so nothing of the user's can be caught by accident.
+    Returns True once nothing listens on the port."""
+    def signal_engine(sig):
+        try:
+            os.killpg(proc.pid, sig)        # started with start_new_session: it leads this group
+        except (ProcessLookupError, PermissionError):
+            pass
+        owner = _port_owner(port)
+        if owner:
+            try:
+                os.kill(owner, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    signal_engine(signal.SIGTERM)
+    for _ in range(10):
+        if not _listening(port):
+            return True
+        time.sleep(1)
+    signal_engine(signal.SIGKILL)
+    time.sleep(1)
+    return not _listening(port)
+
+
+def _amass(eng, out: Path, port: int = AMASS_PORT, startup_wait: int = 60):
+    """amass v5 is two commands around a collection engine (tools.yaml has both):
+    `enum` has the engine collect into amass's own database (~/.config/amass/asset.db),
+    `subs` prints the names found for the domain. The engine is a daemon on `port`.
+    `amass enum` can start one by itself, but on this machine that start-up timed out
+    once in three tries, and amass never stops it. So arsenal starts an engine only
+    when none is listening and stops the one it started; an engine that was already
+    running (the user's own) is left alone. Returns a skip message, or None."""
+    spec = eng.tools["amass"]
+    if spec.get("disabled"):
+        return f"amass: skipped ({spec['disabled']})"
+    if not eng.runner.have(spec["bin"]):
+        return f"skip amass: {spec['bin']} not found"
+    enum_cmd, subs_cmd = spec["commands"]
+    engine = None
+    if not eng.runner.dry_run and not _listening(port):
+        _LOG(f"amass: starting its collection engine (amass binds port {port} on every "
+             f"interface); arsenal stops it when the stage is done")
+        engine = subprocess.Popen([spec["bin"], "engine", "-silent"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+        for _ in range(startup_wait):
+            if _listening(port):
+                break
+            time.sleep(1)
+        if not _listening(port):
+            _stop_amass(engine, port)
+            _warn("amass", f"its collection engine did not start listening on port {port}")
+            return "amass: not run (no collection engine)"
+    try:
+        # enum's exit is a warning, not the end: subs still prints what the database holds
+        _run_tool(eng, "amass", enum_cmd, {}, timeout=900, step="enum")
+        res, msg = _run_tool(eng, "amass", subs_cmd, {"outfile": str(out)}, timeout=120, step="subs")
+        return msg
+    finally:
+        if engine is not None and not _stop_amass(engine, port):
+            _warn("amass", f"could not stop the collection engine it started (port {port} still open)")
+
+
 # ---------------- passive ----------------
 def passive(eng, log):
     d = eng.scope_cfg.get("domain")
-    for tool in ("asnmap", "subfinder", "amass"):
+    for tool in ("asnmap", "subfinder"):
         out = eng.out(f"{tool}.out")
         res, msg = _run_tool(eng, tool, _cmd(eng, tool), {"outfile": str(out)})
         if msg: log(msg); continue
         k, dr = eng.ingest(tool, out)
         log(f"{tool}: +{k} assets ({dr} out-of-scope dropped)")
+    out = eng.out("amass.out")
+    msg = _amass(eng, out)
+    if msg:
+        log(msg)
+    else:
+        k, dr = eng.ingest("amass", out)
+        log(f"amass: +{k} assets ({dr} out-of-scope dropped)")
     # historical URLs (overlapping on purpose)
     for tool in ("gau", "waymore", "urlfinder"):
         out = eng.out(f"{tool}.out")
@@ -259,7 +362,10 @@ def discover(eng, log):
         # content discovery: ffuf + feroxbuster (overlap on purpose, so both always run)
         for tool in ("ffuf", "feroxbuster"):
             out = eng.out(f"{tool}_{safe}.json")
-            res, msg = _run_tool(eng, tool, _cmd(eng, tool),
+            tmpl = _cmd(eng, tool)
+            if tool == "feroxbuster":     # recursion depth is a profile setting
+                tmpl = tmpl.replace("--depth 4", f"--depth {eng.profile.get('fuzz_depth', 4)}")
+            res, msg = _run_tool(eng, tool, tmpl,
                                  {"target": host, "outfile": str(out)}, timeout=1200)
             if msg: log(msg); continue
             k, dr = eng.ingest(tool, out)
@@ -340,6 +446,7 @@ def run_stage(eng, stage: str, log, force: bool = False) -> bool:
     if eng.store.stage_status(stage) == "done" and not force:
         log(f"[{stage}] already done — use --force to re-run"); return True
     eng.store.mark_stage(stage, "running")
+    eng.store.set_meta("profile", eng.profile_name)   # what the report should state
     log(f"=== stage: {stage} ({eng.profile_name}) ===")
     try:
         reason = RUNNERS[stage](eng, log)

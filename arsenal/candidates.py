@@ -50,8 +50,9 @@ STATIC_EXT = {".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".
               ".swf", ".bmp", ".tif", ".tiff", ".txt", ".html", ".htm"}
 
 # signs that a URL carries an old payload rather than real app structure
-JUNK = re.compile(r"[<>\"'`(){}\\]|%3c|%3e|%3f|%22|%27|%28|%29|%7b|%7d|%5c|%00|\.\./"
-                  r"|%2e%2e|union(?:[+ %20]+all)?[+ %20]+select|javascript:|alert\(|onerror", re.I)
+JUNK = re.compile(r"[<>\"'`(){}\\]|%3c|%3e|%3f|%22|%27|%28|%29|%7b|%7d|%5c|%00"
+                  r"|\.\./|\.\.%2f|%2e%2e|\.%2e|%2e\."     # every spelling of ../
+                  r"|union(?:[+ %20]+all)?[+ %20]+select|javascript:|alert\(|onerror", re.I)
 
 # Structural junk: archive entries that were never a real URL of the app. On a
 # well-scanned target these are most of the harvest — e.g. 643 of 974 parameterised
@@ -152,6 +153,22 @@ def crawl_seeds(eng, live: list[str]) -> list[str]:
     return seeds[:300]
 
 
+def _plain_host(url: str) -> str:
+    """Drop the default port from the sample: archives hold `host:80` and `host` for
+    the same page, and a tester should not be shown two spellings of one endpoint.
+    Anything else is returned exactly as written."""
+    p = urlparse(url)
+    host = p.netloc
+    if p.scheme == "http" and host.endswith(":80"):
+        host = host[:-3]
+    elif p.scheme == "https" and host.endswith(":443"):
+        host = host[:-4]
+    if host == p.netloc:
+        return url
+    rest = url.split("://", 1)[1][len(p.netloc):]      # path, query and fragment as written
+    return f"{p.scheme}://{host}{rest}"
+
+
 def _analyze(eng) -> dict:
     """bucket -> {pattern_key: [urls]} for clean patterns, plus '_all' raw lists."""
     urls = set(eng.store.values("url")) | set(eng.store.values("live"))
@@ -200,7 +217,7 @@ def _sample(urls: list, key=None) -> str:
     never handed someone else's payload as the sample."""
     clean = [u for u in urls if not JUNK.search(u) and not CONTROL.search(u)]
     if clean or key is None:
-        return min(clean or urls, key=lambda u: (len(u), u))
+        return _plain_host(min(clean or urls, key=lambda u: (len(u), u)))
     # rebuilt from a real URL of the pattern: the key is lower-cased, and paths and
     # parameter names are case-sensitive on many servers
     first = urlparse(urls[0])

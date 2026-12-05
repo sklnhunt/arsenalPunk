@@ -4,6 +4,9 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import urlparse
+
+from .candidates import JUNK
 
 
 def _lines(path: Path):
@@ -150,9 +153,15 @@ def arjun(path: Path):
 
 
 def nuclei(path: Path):
+    """nuclei -j: one JSON object per finding. The value is keyed on the finding name
+    and the host, not on `matched-at`: that can carry a random probe path (the IIS
+    short-name template matches on /<random>*~1*/a.aspx), and the store de-duplicates
+    on the value, so re-runs would pile up look-alike rows. The exact URL matched is
+    kept in the metadata."""
     for obj in _json_lines(path):
         info = obj.get("info") or {}
-        yield ("vuln", f"{info.get('name','?')} @ {obj.get('matched-at', obj.get('host',''))}", {
+        host = obj.get("host") or obj.get("matched-at", "")
+        yield ("vuln", f"{info.get('name','?')} @ {host}", {
             "severity": info.get("severity"), "template": obj.get("template-id"),
             "matched": obj.get("matched-at"), "tags": info.get("tags"),
         })
@@ -223,26 +232,59 @@ def nmap(path: Path):
             })
 
 
+# What a content-discovery "hit" must be to be worth an asset. A wordlist produces a
+# lot that is not an endpoint: on testasp.vulnweb.com feroxbuster recorded 3,295
+# responses of which 2,983 were 404 pages (they echo the requested path, so each looks
+# unique) and 35 were malformed-request 400s; ffuf's 62 hits were half query-string
+# wordlist entries landing on the broken front page (500). Kept: success, redirect,
+# 401 and 403 (exists, but login required or listing denied). Dropped: every other
+# status, and paths that are payloads rather than names (traversal strings that the
+# server rejects with 403). The query string is dropped too: a fuzzer tests paths.
+_FUZZ_KEEP_STATUS = frozenset(range(200, 400)) | {401, 403}
+
+
+def _fuzz_hit(status, url: str):
+    """The URL to store for a ffuf/feroxbuster hit, or None when it is noise.
+    Returns the path without its query string or fragment."""
+    if status not in _FUZZ_KEEP_STATUS:
+        return None
+    p = urlparse(url)
+    if not p.netloc or JUNK.search(p.path):
+        return None
+    return f"{p.scheme}://{p.netloc}{p.path}"
+
+
 def ffuf(path: Path):
-    """ffuf -of json: one object holding a `results` list, one entry per hit."""
+    """ffuf -of json: one object holding a `results` list, one entry per hit.
+    Shape confirmed against real output (ffuf on the vulnasp engagement)."""
     if not path.exists():
         return
     try:
         data = json.loads(path.read_text(encoding="utf-8", errors="ignore") or "{}")
     except json.JSONDecodeError:
         return
+    seen = set()
     for r in ((data.get("results") if isinstance(data, dict) else None) or []):
-        if r.get("url"):
-            yield ("url", r["url"], {"status": r.get("status"), "length": r.get("length"),
-                                     "words": r.get("words"), "lines": r.get("lines")})
+        url = _fuzz_hit(r.get("status"), r.get("url") or "")
+        if url and url not in seen:      # one path, with and without a query string
+            seen.add(url)
+            yield ("url", url, {"status": r.get("status"), "length": r.get("length"),
+                                "words": r.get("words"), "lines": r.get("lines")})
 
 
 def feroxbuster(path: Path):
-    """feroxbuster --json: one JSON object per line; discoveries have type "result"."""
+    """feroxbuster --json: one JSON object per line. Discoveries have type "response"
+    and carry status, content_length, word_count, line_count and a `wildcard` flag.
+    Shape confirmed against real output (feroxbuster on the vulnasp engagement)."""
+    seen = set()
     for obj in _json_lines(path):
-        if obj.get("type") == "result" and obj.get("url"):
-            yield ("url", obj["url"], {"status": obj.get("status"), "length": obj.get("size"),
-                                       "words": obj.get("words"), "lines": obj.get("lines")})
+        if obj.get("type") != "response" or obj.get("wildcard"):
+            continue
+        url = _fuzz_hit(obj.get("status"), obj.get("url") or "")
+        if url and url not in seen:
+            seen.add(url)
+            yield ("url", url, {"status": obj.get("status"), "length": obj.get("content_length"),
+                                "words": obj.get("word_count"), "lines": obj.get("line_count")})
 
 
 # Map an aggregates-group to its parser. Several tools share a parser-by-format.

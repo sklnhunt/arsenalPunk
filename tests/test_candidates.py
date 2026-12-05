@@ -32,6 +32,10 @@ class TestArchiveJunk(unittest.TestCase):
         "http://target.com/t/fit.txt?.gif",
         "http://target.com/t/fit.txt?.html?",
         "http://testasp.vulnweb.com/t/fit.txt%3f%2500.jpg/news/story/0ap2000000266574",
+        # traversal spellings a fuzzer's wordlist puts in the path (all seen on the target)
+        "http://target.com/.%2e/.%2e/var/www/html/index.html",
+        "http://target.com/..%2fdata/config/microsrv.cfg",
+        "http://target.com/%2e./%2e./etc/passwd",
     ]
 
     def test_junk_never_reaches_a_candidate_list(self):
@@ -77,6 +81,13 @@ class TestRealEndpoints(unittest.TestCase):
         self.assertEqual(_c(urls)["params"], ["http://target.com/Register.asp?RetURL=/x"])
         self.assertEqual(len(_c(["https://target.com:443/a?id=1", "https://target.com/a?id=2"])["idor"]), 1)
         self.assertEqual(len(_c(["http://target.com:8080/a?id=1", "http://target.com/a?id=2"])["idor"]), 2)
+
+    def test_default_port_is_not_shown_in_a_sample(self):
+        # real case: the only archived spelling of this endpoint carried :80
+        self.assertEqual(_c(["http://testasp.vulnweb.com:80/admin"])["admin"],
+                         ["http://testasp.vulnweb.com/admin"])
+        self.assertEqual(_c(["https://Target.com:443/Admin?x=1"])["params"], ["https://Target.com/Admin?x=1"])
+        self.assertEqual(_c(["http://target.com:8080/Admin?x=1"])["params"], ["http://target.com:8080/Admin?x=1"])
 
     def test_path_shaped_value_is_an_inclusion_lead_whatever_the_parameter_is_called(self):
         # real case: the strongest lead on testasp.vulnweb.com, whose parameter is `item`

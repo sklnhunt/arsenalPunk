@@ -54,22 +54,34 @@ so it is not skipped, and `arsenal run` exits with code 1.
 
 | Stage | Tools (overlapping ones merged) |
 |---|---|
-| passive | asnmap · subfinder · gau+waymore+urlfinder · trufflehog (if `github_org`) |
+| passive | asnmap · subfinder+amass · gau+waymore+urlfinder · trufflehog (if `github_org`) |
 | active | alterx→puredns · dnsx · naabu→nmap · httpx |
 | crawl | katana (seeded from known endpoints) · jsluice+xnLinkFinder |
 | discover | ffuf+feroxbuster · arjun · wafw00f · tlsx · graphw00f · wpscan (tech-routed) |
 | scan | nuclei · dalfox (on every parameterised endpoint) |
 
-amass is installed but disabled in `tools.yaml`: the v5 build on this machine is
-built around a persistent collection engine and no longer fits the run-to-file
-pipeline (it is skipped with that reason on every run).
+**amass v5** works differently from the other tools: `amass enum` has a *collection
+engine* (a daemon on port 4000) collect into amass's own database, and `amass subs`
+prints the names found. arsenal runs both in order and looks after the engine: it
+starts one only when none is running, and stops the one it started. An engine that
+was already running is left alone. amass binds port 4000 on **every interface**.
 
 ## Profiles
 
-`quick · standard · deep · stealth` — set rate, threads, wordlist and crawl
-depth. **stealth** runs passive + light active only and skips every scanner and
+`quick · standard · deep · stealth` — set rate, threads, wordlist, crawl depth
+(`katana_depth`) and how deep feroxbuster recurses (`fuzz_depth`; ffuf never
+recurses). **stealth** runs passive + light active only and skips every scanner and
 fuzzer. The engagement `rate_limit` in `scope.yaml` is a hard ceiling no profile
 can exceed. Edit `config/profiles.yaml` to tune.
+
+Two things to know about what a profile does *not* change:
+
+- nuclei runs in automatic mode (`-as`), which is technology-driven: it detected 5
+  technology tags on the first real target and so executed 61 of 7,621 loaded
+  templates. Broader template sets per profile are on the roadmap.
+- Content discovery stores a hit only when it is an endpoint: a success, redirect,
+  401 or 403, and not a traversal payload. 404 and 400 pages and 500s from a broken
+  front page are dropped. The raw tool output keeps everything.
 
 ## Scope (safety)
 
