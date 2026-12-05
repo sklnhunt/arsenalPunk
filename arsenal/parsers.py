@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -64,9 +65,19 @@ def resolved(path: Path):
         yield ("resolved", line.split()[0], {})
 
 
+_DEFAULT_PORT = re.compile(r"^(http://[^/]+):80(?=/|$)|^(https://[^/]+):443(?=/|$)")
+
+
+def _strip_default_port(url: str) -> str:
+    """http://h:80 and http://h are the same host. arsenal probes both forms (bare
+    host + host:port), so without this one host becomes two 'live' assets and every
+    later stage does its work twice."""
+    return _DEFAULT_PORT.sub(lambda m: m.group(1) or m.group(2), url, count=1)
+
+
 def httpx(path: Path):
     for obj in _json_lines(path):
-        url = obj.get("url")
+        url = _strip_default_port(obj.get("url") or "")
         if not url:
             continue
         yield ("live", url, {
@@ -84,10 +95,14 @@ def urls(path: Path):
 
 
 def jsluice(path: Path):
+    """jsluice urls: one JSON object per URL found in a file (url, method, type, ...).
+    `url` is absolute because the run resolves relative paths against the file they
+    came from (tools.yaml: -R); a bare "/api/x" has no host and the scope guard
+    would drop it."""
     for obj in _json_lines(path):
         u = obj.get("url")
         if u:
-            yield ("url", u, {"from": "js"})
+            yield ("url", u, {"from": "js", "method": obj.get("method"), "type": obj.get("type")})
 
 
 def xnlink(path: Path):
@@ -96,18 +111,27 @@ def xnlink(path: Path):
 
 
 def trufflehog(path: Path):
-    """Yield secret locations — detector + source reference, never the raw
-    value. Raw bytes stay in the tool's own output for manual review, so
-    reports and the store stay safe to share with the client."""
+    """Yield secret locations — detector + where it lives, never the raw value.
+    Raw bytes stay in the tool's own output for manual review, so reports, the
+    store and AI prompts stay safe to share with the client.
+
+    trufflehog 3.x JSON (checked against 3.99.9): DetectorName, Verified, and
+    SourceMetadata.Data.<Source>{...}, e.g. Data.Git{repository,file,line,commit}.
+    The secret itself appears in Raw, RawV2 and SecretParts — none are read here.
+    Progress/log lines also arrive as JSON and are skipped by the DetectorName check."""
     for obj in _json_lines(path):
         det = obj.get("DetectorName") or obj.get("detector_name")
         if not det:
             continue
-        src = ((obj.get("SourceMetadata") or {}).get("data")) or {}
-        git = src.get("Git") or {}
-        where = git.get("repository") or src.get("SourceName") or "unknown source"
-        loc = f" @ {git['path']}" if git.get("path") else ""
-        yield ("secret", f"{det} in {where}{loc}", {"detector": det, "meta": src})
+        sources = (obj.get("SourceMetadata") or {}).get("Data") or {}
+        kind, meta = next(iter(sources.items()), (None, {}))
+        meta = meta if isinstance(meta, dict) else {}
+        where = meta.get("repository") or obj.get("SourceName") or kind or "unknown source"
+        loc = f" @ {meta['file']}" if meta.get("file") else ""
+        yield ("secret", f"{det} in {where}{loc}", {
+            "detector": det, "source_type": kind, "verified": obj.get("Verified"),
+            **{k: meta[k] for k in ("file", "line", "commit") if meta.get(k)},
+        })
 
 
 def arjun(path: Path):
@@ -117,9 +141,12 @@ def arjun(path: Path):
         data = json.loads(path.read_text(encoding="utf-8", errors="ignore") or "{}")
     except json.JSONDecodeError:
         return
-    for url, params in (data.items() if isinstance(data, dict) else []):
+    # `arjun -oJ` writes {url: {"method": "GET|POST|JSON", "params": [...], "headers": {...}}}
+    for url, found in (data.items() if isinstance(data, dict) else []):
+        params = found.get("params") if isinstance(found, dict) else None
         for p in (params if isinstance(params, list) else []):
-            yield ("param", f"{url}?{p}", {"url": url, "param": p})
+            yield ("param", f"{url}?{p}",
+                   {"url": url, "param": p, "method": found.get("method")})
 
 
 def nuclei(path: Path):
@@ -132,9 +159,18 @@ def nuclei(path: Path):
 
 
 def dalfox(path: Path):
+    """dalfox v3.3 `scan -f jsonl`: one `meta` summary line per run, then one line per
+    finding. Shape taken from a real run against a reflective test endpoint. The PoC
+    URL is in `data`; type "V" means dalfox asserts the input is exploitable."""
     for obj in _json_lines(path):
-        yield ("xss", obj.get("data") or obj.get("poc") or str(obj)[:120],
-               {"type": obj.get("type"), "severity": obj.get("severity")})
+        if "meta" in obj or not obj.get("data"):
+            continue
+        yield ("xss", obj["data"], {
+            "type": obj.get("type"), "severity": (obj.get("severity") or "").lower(),
+            "param": obj.get("param"), "method": obj.get("method"),
+            "inject_type": obj.get("inject_type"), "cwe": obj.get("cwe"),
+            "evidence": obj.get("evidence"), "message": obj.get("message_str"),
+        })
 
 
 def tlsx(path: Path):
@@ -161,6 +197,54 @@ def wafw00f(path: Path):
             yield ("waf", item.get("url", "?"), {"firewall": item.get("firewall")})
 
 
+def nmap(path: Path):
+    """nmap -oX: one <host> per scanned host, its open ports carrying <service> details."""
+    if not path.exists():
+        return
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        return
+    for host in root.iter("host"):
+        ip = next((a.get("addr") for a in host.iter("address")
+                   if a.get("addrtype") in ("ipv4", "ipv6")), None)
+        names = [h.get("name") for h in host.iter("hostname") if h.get("name")]
+        for port in host.iter("port"):
+            state = port.find("state")
+            if state is None or state.get("state") != "open":
+                continue
+            svc = port.find("service")
+            yield ("service", f"{ip}:{port.get('portid')}", {
+                "ip": ip, "host": names[0] if names else None,
+                "port": port.get("portid"), "proto": port.get("protocol"),
+                "service": svc.get("name") if svc is not None else None,
+                "product": svc.get("product") if svc is not None else None,
+                "version": svc.get("version") if svc is not None else None,
+            })
+
+
+def ffuf(path: Path):
+    """ffuf -of json: one object holding a `results` list, one entry per hit."""
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="ignore") or "{}")
+    except json.JSONDecodeError:
+        return
+    for r in ((data.get("results") if isinstance(data, dict) else None) or []):
+        if r.get("url"):
+            yield ("url", r["url"], {"status": r.get("status"), "length": r.get("length"),
+                                     "words": r.get("words"), "lines": r.get("lines")})
+
+
+def feroxbuster(path: Path):
+    """feroxbuster --json: one JSON object per line; discoveries have type "result"."""
+    for obj in _json_lines(path):
+        if obj.get("type") == "result" and obj.get("url"):
+            yield ("url", obj["url"], {"status": obj.get("status"), "length": obj.get("size"),
+                                       "words": obj.get("words"), "lines": obj.get("lines")})
+
+
 # Map an aggregates-group to its parser. Several tools share a parser-by-format.
 PARSERS = {
     "asnmap": asnmap, "subfinder": subs, "amass": subs, "alterx": subs,
@@ -168,7 +252,7 @@ PARSERS = {
     "gau": urls, "waymore": urls, "urlfinder": urls, "katana": urls,
     "jsluice": jsluice, "xnLinkFinder": xnlink, "trufflehog": trufflehog,
     "arjun": arjun, "nuclei": nuclei, "dalfox": dalfox, "wafw00f": wafw00f,
-    "tlsx": tlsx,
+    "tlsx": tlsx, "ffuf": ffuf, "feroxbuster": feroxbuster, "nmap": nmap,
 }
 
 

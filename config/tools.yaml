@@ -6,10 +6,16 @@
 # `sends_traffic: true` marks a tool that touches the target directly; these are
 # gated by the active-traffic profile flag so `stealth` can skip them.
 # `aggregates` groups tools whose results are merged+deduped into one dataset.
+# `expect_output: true` marks a tool that always writes output; exit 0 + an empty
+# file is then reported as a warning instead of looking like a clean run.
+# `disabled: "<reason>"` skips a tool and prints the reason on every run.
+# `ok_exit_codes` lists extra exit codes that count as success (scanners such as
+# nuclei and dalfox exit 1 when they find something). Accepted only with output.
 
 asnmap:
   bin: asnmap
   aggregates: asn
+  expect_output: true    # always returns the ASN block for a resolvable domain
   commands:
     - "asnmap -d {domain} -silent -json -o {outfile}"
 
@@ -22,15 +28,21 @@ subfinder:
 amass:
   bin: amass
   aggregates: subdomains
+  # The installed build is OWASP Amass v5, which was rewritten around a persistent
+  # collection engine (a daemon on port 4000, results kept in ~/.config/amass/asset.db)
+  # and no longer accepts -o or -passive. The v4 template below is kept for reference;
+  # v5 needs its own integration before it can be re-enabled.
+  disabled: "amass v5 is engine-based and does not fit the run-to-file pipeline yet (see STATUS.md)"
   commands:
     - "amass enum -passive -d {domain} -silent -o {outfile}"
 
 alterx:
   bin: alterx
   aggregates: subdomains
-  # expands permutations from known subs; resolved by puredns
+  # expands permutations from known subs; resolved by puredns.
+  # alterx v0.1.0 does not read a file passed to -l; the list goes in on stdin.
   commands:
-    - "alterx -l {infile} -silent -o {outfile}"
+    - "cat '{infile}' | alterx -silent -o '{outfile}'"
 
 puredns:
   bin: puredns
@@ -42,6 +54,7 @@ puredns:
 dnsx:
   bin: dnsx
   aggregates: resolved
+  expect_output: true    # writes a record for every name that resolves
   commands:
     - "dnsx -l {infile} -silent -a -aaaa -cname -resp -json -o {outfile}"
 
@@ -64,6 +77,7 @@ httpx:
   bin: httpx
   aggregates: live
   sends_traffic: true
+  expect_output: true    # writes a line for every host that answers
   commands:
     - "httpx -l {infile} -td -title -sc -cl -favicon -tls-grab -cdn -fr -json -o {outfile}"
 
@@ -95,9 +109,14 @@ katana:
 jsluice:
   bin: jsluice
   aggregates: js
-  # run over collected JS URLs; emits urls+secrets as json lines
+  # One jsluice run per JS URL, so relative paths it finds (/api/x) are resolved
+  # against the file they came from — a bare relative path has no host and the scope
+  # guard would drop it. `-u` prints each URL once per file. (In this jsluice build
+  # -I means "ignore string literals", not "input file".)
   commands:
-    - "jsluice urls -I {infile} > {outfile}"
+    - >-
+      while read -r u; do jsluice urls -u -R "$u" "$u"; done
+      < '{infile}' > '{outfile}'
 
 xnLinkFinder:
   bin: xnLinkFinder
@@ -108,9 +127,11 @@ xnLinkFinder:
 trufflehog:
   bin: trufflehog
   aggregates: secrets
-  # github org scan; {target} = org name, set in scope.yaml github_org
+  # github org scan; {target} = org name, set in scope.yaml github_org.
+  # --no-update is required: 3.9x tries to replace its own binary on every run and
+  # exits 1 before scanning when /usr/local/bin is not user-writable.
   commands:
-    - "trufflehog github --org={target} --json > {outfile}"
+    - "trufflehog github --org={target} --no-update --json > '{outfile}'"
 
 ffuf:
   bin: ffuf
@@ -165,6 +186,7 @@ nuclei:
   bin: nuclei
   aggregates: vulns
   sends_traffic: true
+  ok_exit_codes: [0, 1]   # exits 1 when it reports findings
   commands:
     - "nuclei -l {infile} -as -rl {rate} -severity low,medium,high,critical -j -o {outfile} -silent"
 
@@ -172,5 +194,9 @@ dalfox:
   bin: dalfox
   aggregates: xss
   sends_traffic: true
+  # dalfox v3.3 (rewritten CLI): the list goes to `scan -i file`, not `file`. It is
+  # unlimited by default (50 workers), so --rate-limit carries the engagement ceiling.
+  # Output is JSONL: one meta line, then one line per finding.
+  ok_exit_codes: [0, 1]   # exits 1 when it finds a vulnerability
   commands:
-    - "dalfox file {infile} --format json -o {outfile} --silence"
+    - "dalfox scan -i file '{infile}' -f jsonl -o '{outfile}' --silence --rate-limit {rate}"

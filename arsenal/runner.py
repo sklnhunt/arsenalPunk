@@ -1,12 +1,30 @@
 """Command runner: substitutes placeholders, runs tools, logs every invocation."""
 from __future__ import annotations
+import os
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 import json
 from pathlib import Path
 from datetime import datetime, timezone
+
+# Characters that mean a template needs a shell (a pipe or redirection). Checked on
+# the *template*, never on the rendered command: a "|" inside a harvested URL must
+# not be able to switch a plain command into shell mode.
+SHELL_CHARS = "><|"
+
+
+def _kill_group(proc):
+    """SIGKILL the command's whole process group. Killing only the shell would leave
+    a timed-out scanner running as an orphan, still sending traffic after the
+    stage has given up on it."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.kill()
 
 
 class Runner:
@@ -34,20 +52,28 @@ class Runner:
             return {"tool": tool, "cmd": cmd, "rc": 0, "dry_run": True, "secs": 0}
 
         self._log({"tool": tool, "cmd": cmd, "target": subs.get("target") or subs.get("domain")})
+        # errors="replace": a tool printing one non-UTF-8 byte must not turn a
+        # finished run into a Python decode error with an unknown exit code.
+        # start_new_session: the command leads its own process group, so a timeout
+        # can take the tool (and any pipeline it is part of) down with it.
+        use_shell = any(ch in template for ch in SHELL_CHARS)
         try:
-            if ">" in cmd:
-                # shell needed for redirection
-                proc = subprocess.run(cmd, shell=True, capture_output=True,
-                                      text=True, timeout=timeout)
+            proc = subprocess.Popen(cmd if use_shell else shlex.split(cmd), shell=use_shell,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, errors="replace", start_new_session=True)
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_group(proc)
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:   # a descendant kept the pipe open
+                    out, err = "", ""
+                res = {"tool": tool, "cmd": cmd, "rc": -1, "error": "timeout",
+                       "stderr_tail": (err or "")[-2000:]}
             else:
-                proc = subprocess.run(shlex.split(cmd), capture_output=True,
-                                      text=True, timeout=timeout)
-            res = {"tool": tool, "cmd": cmd, "rc": proc.returncode,
-                   "stdout_tail": proc.stdout[-2000:], "stderr_tail": proc.stderr[-2000:]}
-        except subprocess.TimeoutExpired as e:
-            err = e.stderr.decode(errors="ignore") if isinstance(e.stderr, bytes) else (e.stderr or "")
-            res = {"tool": tool, "cmd": cmd, "rc": -1, "error": "timeout",
-                   "stderr_tail": err[-2000:]}
+                res = {"tool": tool, "cmd": cmd, "rc": proc.returncode,
+                       "stdout_tail": (out or "")[-2000:], "stderr_tail": (err or "")[-2000:]}
         except Exception as e:  # noqa: BLE001
             res = {"tool": tool, "cmd": cmd, "rc": -1, "error": str(e), "stderr_tail": ""}
         res["secs"] = round(time.time() - started, 1)

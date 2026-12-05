@@ -81,8 +81,7 @@ def run(name: str, profile: str = typer.Option("standard", "--profile", "-p"),
             con.print(f"[red]unknown stage {st}[/red] (have: {', '.join(pipeline.STAGES)})")
             raise typer.Exit(1)
     pipeline.reset_warnings()
-    for st in stages:
-        pipeline.run_stage(eng, st, _log, force=force)
+    failed = [st for st in stages if not pipeline.run_stage(eng, st, _log, force=force)]
     n = write_candidates(eng)
     con.print(f"[green]candidate patterns[/green]: {n}  (full URL lists: candidates/*_all.txt)")
     report_mod.write_report(eng)
@@ -92,7 +91,13 @@ def run(name: str, profile: str = typer.Option("standard", "--profile", "-p"),
         for w in pipeline.WARNINGS:
             con.print(f"  [yellow]- {w}[/yellow]")
         con.print(f"  details: {eng.dir/'activity.log'} (stderr_tail on failed entries)")
+    if failed:
+        con.print(f"[red]✗ stage(s) ended with nothing usable:[/red] {', '.join(failed)} "
+                  f"(fix the problems above, then re-run)")
     eng.close()
+    if failed:
+        # non-zero exit so scripts and scheduled runs can tell a real failure from a clean pass
+        raise typer.Exit(1)
 
 
 @app.command()

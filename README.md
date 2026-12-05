@@ -48,15 +48,21 @@ Everything lands in `~/engagements/acme/`: `recon/` (raw tool output),
 `passive → active → crawl → discover → scan`
 
 Run one at a time with `--stage`, re-run with `--force`. A completed stage is
-skipped on the next run so you can resume.
+skipped on the next run so you can resume. A stage that finishes with nothing
+usable (for example `active` finding no live host) is marked **failed** instead,
+so it is not skipped, and `arsenal run` exits with code 1.
 
 | Stage | Tools (overlapping ones merged) |
 |---|---|
-| passive | asnmap · subfinder+amass · gau+waymore+urlfinder · trufflehog |
+| passive | asnmap · subfinder · gau+waymore+urlfinder · trufflehog (if `github_org`) |
 | active | alterx→puredns · dnsx · naabu→nmap · httpx |
-| crawl | katana · jsluice+xnLinkFinder |
-| discover | ffuf+feroxbuster · arjun · wafw00f · testssl · graphw00f · wpscan (tech-routed) |
-| scan | nuclei · dalfox (on XSS candidates) |
+| crawl | katana (seeded from known endpoints) · jsluice+xnLinkFinder |
+| discover | ffuf+feroxbuster · arjun · wafw00f · tlsx · graphw00f · wpscan (tech-routed) |
+| scan | nuclei · dalfox (on every parameterised endpoint) |
+
+amass is installed but disabled in `tools.yaml`: the v5 build on this machine is
+built around a persistent collection engine and no longer fits the run-to-file
+pipeline (it is skipped with that reason on every run).
 
 ## Profiles
 
@@ -70,6 +76,13 @@ can exceed. Edit `config/profiles.yaml` to tune.
 `scope.yaml` is checked before any host/IP/URL is touched. Out-of-scope items are
 written to `out_of_scope.log` and never scanned. CDN/cloud IPs are scoped by
 hostname, not range. Edit in/out domains and CIDRs there.
+
+A bare IP address is **out of scope unless** it is covered by `in_scope.cidrs` or
+arsenal resolved it itself from an in-scope domain during the run. An IP-literal
+URL harvested from public archives is therefore dropped, never scanned.
+
+If a tool hits its time limit, the runner kills the tool's whole process group, so
+no scanner keeps sending traffic after the stage has moved on.
 
 ## Optional integrations
 
@@ -88,12 +101,37 @@ hostname, not range. Edit in/out domains and CIDRs there.
 touching code. Add a tool by adding an entry plus, if its output format is new, a
 parser in `arsenal/parsers.py`.
 
+Optional keys per tool:
+
+| Key | Meaning |
+|---|---|
+| `sends_traffic: true` | touches the target; `stealth` skips it |
+| `expect_output: true` | always writes output, so exit 0 + empty file is reported as a warning |
+| `ok_exit_codes: [0, 1]` | exit codes that count as success (scanners exit 1 on findings); accepted only when output was written |
+| `disabled: "<reason>"` | skip the tool and print the reason on every run |
+
+A template containing `>`, `<` or `|` runs through a shell; quote substituted
+paths in those (`'{infile}'`). Every other template runs without one.
+
+## Tests
+
+```bash
+cd ~/pentestArsenal
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+Parser tests use the output shapes of the tool versions installed on this machine.
+Two of them run the real `tools.yaml` commands for jsluice and dalfox against a
+throwaway web server on 127.0.0.1, and are skipped when the tool is not installed.
+
 ## Layout
 
 ```
 pentestArsenal/
 ├── arsenal/        # package: cli, scope, store, runner, pipeline, candidates, report, integrations
 ├── config/         # tools.yaml, profiles.yaml  (edit these)
+├── tests/          # python3 -m unittest discover -s tests -p 'test_*.py'
 ├── templates/      # your custom nuclei templates
+├── STATUS.md       # what works, what was fixed, what is planned
 └── wordlists/      # your existing wordlists (used as-is)
 ```

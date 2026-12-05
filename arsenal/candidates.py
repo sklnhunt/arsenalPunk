@@ -42,13 +42,57 @@ ADMIN_HINTS = {"admin", "administrator", "manage", "management", "dashboard", "c
                "internal", "staff", "backend", "cpanel", "portal", "debug", "actuator",
                "swagger", "api-docs", "phpmyadmin", "wp-admin", "adminer"}
 
+# A query string on a static file is never processed server-side, and on a heavily
+# scanned target such archive entries dominate the harvest (.txt/.html added after
+# 201 of 210 remaining "patterns" on testasp.vulnweb.com were /t/fit.txt?… variants).
 STATIC_EXT = {".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff",
               ".woff2", ".ttf", ".eot", ".map", ".mp4", ".mp3", ".webp", ".pdf", ".zip",
-              ".swf", ".bmp", ".tif", ".tiff"}
+              ".swf", ".bmp", ".tif", ".tiff", ".txt", ".html", ".htm"}
 
 # signs that a URL carries an old payload rather than real app structure
-JUNK = re.compile(r"[<>\"'`(){}\\]|%3c|%3e|%22|%27|%28|%29|%7b|%7d|%5c|\.\./|%2e%2e"
-                  r"|union[+ %20]+select|javascript:|alert\(|onerror", re.I)
+JUNK = re.compile(r"[<>\"'`(){}\\]|%3c|%3e|%3f|%22|%27|%28|%29|%7b|%7d|%5c|%00|\.\./"
+                  r"|%2e%2e|union(?:[+ %20]+all)?[+ %20]+select|javascript:|alert\(|onerror", re.I)
+
+# Structural junk: archive entries that were never a real URL of the app. On a
+# well-scanned target these are most of the harvest — e.g. 643 of 974 parameterised
+# URLs on testasp.vulnweb.com were `/t/fit.txt?\x00.com/chart?cht=qr&...` left behind
+# by earlier scanners. Two tells that no real URL has:
+#   - a raw control character (NUL etc.) anywhere in the URL
+#   - a parameter name holding a path separator or `?`, or starting with a dot
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+BAD_PARAM = re.compile(r"[/\\?#]")
+
+
+def _bad_param(name: str) -> bool:
+    """`?q=a&hl=en` → fine. `?.com/search?hl=en` → the 'name' is `.com/search?hl`.
+    A dot is allowed inside a name (user.name, filter[name].x), just not leading.
+    `name` is already percent-decoded, so this also catches an encoded NUL (%00)."""
+    return (bool(CONTROL.search(name)) or name.startswith(".")
+            or bool(BAD_PARAM.search(name)))
+
+
+def _norm_netloc(scheme: str, netloc: str) -> str:
+    """host:80 over http and host:443 over https are the same host as the bare name."""
+    netloc = netloc.lower()
+    if scheme == "http" and netloc.endswith(":80"):
+        return netloc[:-3]
+    if scheme == "https" and netloc.endswith(":443"):
+        return netloc[:-4]
+    return netloc
+
+
+# a whole value shaped like a relative path on disk: "html/about.html", "../../etc/passwd"
+_PATH_SHAPED = re.compile(r"^(?:\.\./)*[\w.\-~]+(?:/[\w.\-~]+)+$")
+
+
+def _looks_like_file_path(value: str) -> bool:
+    """`item=html/about.html`, `tpl=../../etc/passwd`: a value that is entirely a path
+    on the server's disk suggests inclusion, whatever the parameter is called. The
+    name hints alone missed Templatize.asp?item=html/about.html on testasp.vulnweb.com,
+    which is the strongest lead on that site. The whole value must be a path: a URL,
+    a same-site URL path (RetURL=/showforum.asp) or an old SQLi payload that happens
+    to contain "../" somewhere inside it do not count."""
+    return bool(_PATH_SHAPED.fullmatch(value.strip()))
 
 _ID_SEG = re.compile(r"^(\d+|[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", re.I)
 _SPLIT = re.compile(r"[._\-]")
@@ -73,6 +117,41 @@ def _tokens(path: str) -> set:
     return toks
 
 
+# A path that is safe to start a crawler from: plain ASCII name characters only ...
+_CLEAN_PATH = re.compile(r"^[A-Za-z0-9_./~-]*$")
+# ... and no file extension buried inside a segment. Archive junk on a scanned target
+# looks like "/t/fit.txt5-Excellent5-Excellent", "/Login.asp[/url]" or "/%E2%80%99";
+# fed to katana as seeds, 300 of them produced 264 junk links (testasp.vulnweb.com).
+_EMBEDDED_EXT = (".txt", ".js", ".html", ".htm", ".asp", ".aspx", ".php", ".css", ".gif",
+                 ".jpg", ".jpeg", ".png")
+
+
+def _plausible_endpoint_path(path: str) -> bool:
+    if not _CLEAN_PATH.fullmatch(path):
+        return False
+    return not any(ext in seg and not seg.endswith(ext)
+                   for seg in path.split("/") for ext in _EMBEDDED_EXT)
+
+
+def crawl_seeds(eng, live: list[str]) -> list[str]:
+    """Clean in-scope endpoints already in the store, for the crawler to start from
+    besides the front page. On testasp.vulnweb.com the root answers 500, so a crawl
+    seeded with the host alone found a single URL while seven real endpoints were
+    already known. Parameterless, non-static, junk-free, plausible, capped."""
+    origins = {f"{urlparse(u).scheme}://{urlparse(u).netloc}" for u in live}
+    seeds, seen = [], set()
+    for u in sorted(eng.store.values("url")):
+        p = urlparse(u)
+        if p.query or JUNK.search(u) or CONTROL.search(u):
+            continue
+        if os.path.splitext(p.path)[1] in STATIC_EXT or not _plausible_endpoint_path(p.path):
+            continue
+        if f"{p.scheme}://{p.netloc}" in origins and u not in seen:
+            seen.add(u)
+            seeds.append(u)
+    return seeds[:300]
+
+
 def _analyze(eng) -> dict:
     """bucket -> {pattern_key: [urls]} for clean patterns, plus '_all' raw lists."""
     urls = set(eng.store.values("url")) | set(eng.store.values("live"))
@@ -82,15 +161,18 @@ def _analyze(eng) -> dict:
     for u in urls:
         try:
             p = urlparse(u)
-            params = [k.lower() for k in parse_qs(p.query, keep_blank_values=True)]
+            qs = parse_qs(p.query, keep_blank_values=True)
+            params = [k.lower() for k in qs]
         except ValueError:
             continue
-        if not p.netloc:
-            continue
+        if not p.netloc or CONTROL.search(u) or any(_bad_param(k) for k in params):
+            continue        # never a real URL of this app: kept out of every list
         path = (p.path or "/").lower()
         if os.path.splitext(path)[1] in STATIC_EXT:
             continue
         hits = [b for b, hints in BUCKETS.items() if any(x in hints for x in params)]
+        if "lfi" not in hits and any(_looks_like_file_path(v) for vals in qs.values() for v in vals):
+            hits.append("lfi")
         if params:
             hits.append("params")
         path_junk = bool(JUNK.search(p.path or ""))
@@ -104,7 +186,7 @@ def _analyze(eng) -> dict:
                 hits.append("graphql")
         if not hits:
             continue
-        key = (p.netloc.lower(), _norm_path(path), tuple(sorted(set(params))))
+        key = (_norm_netloc(p.scheme, p.netloc), _norm_path(path), tuple(sorted(set(params))))
         for b in hits:
             raw[b].add(u)
             if not path_junk:           # payload-in-path URLs are not real endpoints
@@ -112,15 +194,24 @@ def _analyze(eng) -> dict:
     return {"groups": groups, "raw": raw}
 
 
-def _sample(urls: list) -> str:
-    clean = [u for u in urls if not JUNK.search(u)]
-    return min(clean or urls, key=lambda u: (len(u), u))
+def _sample(urls: list, key=None) -> str:
+    """A clean URL if the pattern has one. If every archived variant carries a
+    payload, the pattern is rebuilt with empty values instead, so a tester is
+    never handed someone else's payload as the sample."""
+    clean = [u for u in urls if not JUNK.search(u) and not CONTROL.search(u)]
+    if clean or key is None:
+        return min(clean or urls, key=lambda u: (len(u), u))
+    # rebuilt from a real URL of the pattern: the key is lower-cased, and paths and
+    # parameter names are case-sensitive on many servers
+    first = urlparse(urls[0])
+    names = parse_qs(first.query, keep_blank_values=True)      # original case and order
+    return f"{first.scheme or 'http'}://{first.netloc}{first.path}?" + "&".join(f"{k}=" for k in names)
 
 
 def candidates(eng) -> dict:
     """bucket -> one representative URL per unique endpoint+params pattern."""
     groups = _analyze(eng)["groups"]
-    out = {b: sorted(_sample(v) for v in g.values()) for b, g in groups.items()}
+    out = {b: sorted(_sample(v, k) for k, v in g.items()) for b, g in groups.items()}
     return {k: v for k, v in out.items() if v}
 
 
@@ -136,7 +227,7 @@ def write_candidates(eng) -> dict:
         if g:
             lines = []
             for key, urls in sorted(g.items()):
-                lines.append(f"{_sample(urls)}\t# {len(urls)} url(s)")
+                lines.append(f"{_sample(urls, key)}\t# {len(urls)} url(s)")
             (cdir / f"{b}.txt").write_text("\n".join(lines) + "\n")
             counts[b] = len(g)
         if a["raw"][b]:

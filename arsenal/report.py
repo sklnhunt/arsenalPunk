@@ -15,7 +15,7 @@ def build_markdown(eng) -> str:
     L = [f"# Recon summary — {eng.name}", "",
          f"_Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · profile: {eng.profile_name}_",
          "", "## Asset counts", ""]
-    for kind in ("subdomain", "resolved", "ip", "port", "live", "url", "param",
+    for kind in ("subdomain", "resolved", "ip", "port", "live", "service", "url", "param",
                  "waf", "secret", "vuln", "xss"):
         if kind in c:
             L.append(f"- **{kind}**: {c[kind]}")
@@ -37,6 +37,15 @@ def build_markdown(eng) -> str:
         for r in vulns[:300]:
             d = r["data"]
             L.append(f"| {d.get('severity','?')} | {r['value'][:80]} | {d.get('template','')} |")
+    # XSS findings (dalfox)
+    xss = _sev_order(eng.store.rows("xss"))
+    if xss:
+        L += ["", "## XSS findings (dalfox)", "", "| Severity | Param | Evidence | PoC |",
+              "| --- | --- | --- | --- |"]
+        for r in xss[:200]:
+            d = r["data"]
+            L.append(f"| {d.get('severity','?')} | {d.get('param','?')} | "
+                     f"{(d.get('evidence') or '')[:70]} | {r['value'][:200]} |")
     # candidates
     cand = candidates(eng)
     if cand:
