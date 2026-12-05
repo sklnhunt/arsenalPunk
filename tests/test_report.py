@@ -62,6 +62,21 @@ class TestCandidatesInReport(unittest.TestCase):
         self.assertIn("## XSS findings (dalfox)", md)
         self.assertIn("| high | q | DOM verification ok | http://target.com/a?q=%3Csvg%20onload%3D1%3E |", md)
 
+    def test_what_the_fuzzers_found_is_reported_even_when_no_hint_claims_it(self):
+        # real case: on Juice Shop /ftp (an open directory listing) and /metrics were
+        # in the store and in no candidate list, so the report never mentioned them
+        rows = [{"kind": "url", "value": u, "tools": t, "first_seen": 0, "data": {"status": s}}
+                for u, t, s in [("http://target.com/ftp", ["ffuf"], 200),
+                                ("http://target.com/ftp/.env", ["ffuf"], 403),
+                                ("http://target.com/search?q=1", ["ffuf"], 200),        # under params above
+                                ("http://target.com/rest/admin", ["jsluice-strings"], None)]]  # no fuzzer
+        md = report.build_markdown(_eng(["http://target.com/search?q=1"], rows=rows))
+        self.assertIn("## Found by content discovery", md)
+        self.assertIn("| `http://target.com/ftp` | 200 | ffuf |", md)
+        self.assertIn("| `http://target.com/ftp/.env` | 403 | ffuf |", md)
+        self.assertEqual(md.count("search?q=1` | 200"), 0)
+        self.assertEqual(md.count("rest/admin"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

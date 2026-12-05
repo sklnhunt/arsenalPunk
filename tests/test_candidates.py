@@ -172,6 +172,31 @@ class TestCrawlSeeds(unittest.TestCase):
     def test_capped(self):
         self.assertEqual(len(self._seeds([f"http://target.com/p{i}" for i in range(1000)])), 300)
 
+    def test_product_images_are_not_seeds(self):
+        # .avif was missing from the static list, so 15 product images found on
+        # Juice Shop were each about to be handed to the headless crawler
+        self.assertEqual(self._seeds(["http://target.com/assets/public/images/products/apple_juice-1x.avif"]), [])
+
+
+class TestTransportHandshakes(unittest.TestCase):
+    """Real-time transport polling (socket.io and its likes): every poll of one
+    endpoint is a new URL. A headless crawl of Juice Shop produced 14 of them, and
+    two of them took places in params.txt."""
+
+    URLS = ["http://target.com/socket.io/?EIO=4&transport=polling&t=djqe4pvp",
+            "http://target.com/socket.io/?EIO=4&transport=polling&t=djqm3pim&sid=shbkPI-_hS37BbOkAAAC",
+            "http://target.com/SignalR/negotiate",
+            "http://target.com/rest/products/search?q="]
+
+    def test_they_reach_no_candidate_list(self):
+        cands = _c(self.URLS)
+        self.assertEqual(sorted(cands), ["params", "sqli", "xss"])
+        self.assertTrue(all(v == [self.URLS[-1]] for v in cands.values()), cands)
+
+    def test_they_are_not_crawl_seeds(self):
+        eng = type("Eng", (), {"store": _Store(self.URLS)})()
+        self.assertEqual(crawl_seeds(eng, ["http://target.com"]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,10 +75,17 @@ class Store:
         self.db.commit()
         return aid
 
-    def values(self, kind: str) -> list[str]:
-        rows = self.db.execute(
-            "SELECT value FROM assets WHERE kind=? ORDER BY value", (kind,)
-        ).fetchall()
+    def values(self, kind: str, tool: str | None = None) -> list[str]:
+        """Values of one kind; with `tool`, only those that tool reported."""
+        if tool is None:
+            rows = self.db.execute(
+                "SELECT value FROM assets WHERE kind=? ORDER BY value", (kind,)
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT a.value FROM assets a JOIN provenance p ON p.asset_id=a.id "
+                "WHERE a.kind=? AND p.tool=? ORDER BY a.value", (kind, tool)
+            ).fetchall()
         return [r["value"] for r in rows]
 
     def rows(self, kind: str) -> list[dict]:

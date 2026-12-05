@@ -5,6 +5,7 @@ Run: python3 tests/test_parsers.py"""
 import contextlib
 import http.server
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -37,11 +38,18 @@ class TestArjun(unittest.TestCase):
 
     def test_params_come_from_the_inner_object(self):
         text = '{"http://target.com/search": {"headers": {"User-Agent": "x"}, "method": "GET", "params": ["q", "page"]}}'
-        self.assertEqual([(k, v) for k, v, _ in _parse(parsers.arjun, text)], [
-            ("param", "http://target.com/search?q"),
-            ("param", "http://target.com/search?page"),
-        ])
-        self.assertEqual(_parse(parsers.arjun, text)[0][2]["method"], "GET")
+        (kind, value, data), = _parse(parsers.arjun, text)
+        self.assertEqual((kind, value), ("param", "http://target.com/search?q=&page="))
+        self.assertEqual((data["method"], data["params"]), ("GET", ["q", "page"]))
+
+    def test_a_url_that_already_carries_parameters(self):
+        # real case: arjun on http://…/rest/user/change-password?current= found "new".
+        # Stored as url?param that read as current=new: a found name as an existing value
+        text = ('{"http://target.com/change-password?current=": {"method": "GET", "params": ["new"]},'
+                ' "http://target.com/Challenges/?key=x": {"method": "GET", "params": ["q", "key", "id"]}}')
+        self.assertEqual([v for _, v, _ in _parse(parsers.arjun, text)], [
+            "http://target.com/change-password?current=&new=",
+            "http://target.com/Challenges/?key=&q=&id="])       # the original first, once
 
     def test_no_findings(self):
         self.assertEqual(_parse(parsers.arjun, "{}"), [])
@@ -151,8 +159,69 @@ class TestNmap(unittest.TestCase):
         self.assertEqual(data["product"], "Microsoft IIS httpd")
         self.assertEqual(data["host"], "testasp.vulnweb.com")
 
+    def test_a_port_table_name_is_not_a_detection(self):
+        # real case: nmap on Juice Shop's port 3000 matched no fingerprint and named
+        # the service "ppp" — the registered name of port 3000, not a finding
+        xml = self.XML.replace('<service name="http" product="Microsoft IIS httpd" version="8.5"/>',
+                               '<service name="ppp" method="table" conf="3"/>')
+        data = _parse(parsers.nmap, xml)[0][2]
+        self.assertIsNone(data["service"])
+        self.assertEqual(data["method"], "table")
+
+    def test_a_fingerprinted_service_keeps_its_name(self):
+        xml = self.XML.replace('<service name="http" product', '<service name="http" method="probed" conf="10" product')
+        (kind, value, data), = _parse(parsers.nmap, xml)
+        self.assertEqual((data["service"], data["method"], data["product"]),
+                         ("http", "probed", "Microsoft IIS httpd"))
+
     def test_partial_file(self):
         self.assertEqual(_parse(parsers.nmap, "<?xml version=\"1.0\"?><nmaprun><host"), [])
+
+
+class TestJsluiceStrings(unittest.TestCase):
+    """jsluice query -f: the strings of a JS file, each with the file it came from.
+    The values are as the tool prints them, taken from the Juice Shop bundles."""
+
+    FILE = "http://172.24.77.67:3000/main.js"
+    ORIGIN = "http://172.24.77.67:3000"
+
+    def _rows(self, *values):
+        text = "\n".join(json.dumps({"filename": self.FILE, "matches": v}) for v in values)
+        return _parse(parsers.jsluice_strings, text)
+
+    def test_api_paths_become_urls_of_their_file(self):
+        rows = self._rows('"/api/Users"', "`/rest/admin`", "`/api/Users`",
+                          "`/rest/image-captcha/`", "`/api/Challenges/?key=nftMintChallenge`")
+        self.assertEqual([v for _, v, _ in rows], [
+            self.ORIGIN + p for p in ("/api/Users", "/rest/admin", "/rest/image-captcha/",
+                                      "/api/Challenges/?key=nftMintChallenge")])     # the repeat: one URL
+        self.assertEqual((rows[0][0], rows[0][2]), ("url", {"from": "js", "file": self.FILE}))
+
+    def test_expressions_in_a_template_string(self):
+        for value, endpoint in [("`${this.hostServer}/rest/2fa/setup`", "/rest/2fa/setup"),
+                                ("`${this.hostServer}/rest/products/search?q=${t}`",
+                                 "/rest/products/search?q="),
+                                # a gap where the id goes, and a generated file: neither is an endpoint
+                                ("`${this.hostServer}/rest/basket/${t}/checkout`", None),
+                                ("`${this.hostServer}/ftp/order_${t}.pdf`", None)]:
+            self.assertEqual([v for _, v, _ in self._rows(value)],
+                             [self.ORIGIN + endpoint] if endpoint else [], value)
+
+    def test_front_end_routes_and_junk_are_not_endpoints(self):
+        for value in ('"/login"', "`/about`", "`/profile`",                   # single-segment routes
+                      '"/10"', '"/20 "', '"/."', '"/"', '"/>"', '"/(${x})"',  # junk from the same bundle
+                      '"/api/../x"', '"//ipinfo.io"', '"/api Users"',        # dot segments / another host
+                      '"api/Users"', '"/assets/public/favicon_js.ico"'):     # relative / a static file
+            self.assertEqual(self._rows(value), [], value)
+
+    def test_a_nested_front_end_route_is_kept(self):
+        # "/address/edit/" has two segments like an API path: the rule cannot tell
+        # them apart, and a real path of the app costs one request
+        self.assertEqual([v for _, v, _ in self._rows("`/address/edit/`")], [self.ORIGIN + "/address/edit/"])
+
+    def test_a_local_file_name_has_no_host_to_check(self):
+        text = json.dumps({"filename": "main.js", "matches": '"/api/Users"'})
+        self.assertEqual(_parse(parsers.jsluice_strings, text), [])
 
 
 class TestContentDiscovery(unittest.TestCase):
@@ -198,6 +267,20 @@ class TestContentDiscovery(unittest.TestCase):
 
     def test_ffuf_no_hits(self):
         self.assertEqual(_parse(parsers.ffuf, '{"url": "http://target.com/FUZZ", "results": []}'), [])
+
+    def test_a_success_with_no_body_is_not_an_endpoint(self):
+        # real case: on Juice Shop ffuf reported 33 status-200 hits with no body, spread
+        # over the run — answers cut off under load; every path answers like any other
+        text = json.dumps({"results": [
+            {"url": "http://target.com/exoops", "status": 200, "length": 0, "words": 1, "lines": 1},
+            {"url": "http://target.com/ftp", "status": 200, "length": 11318, "words": 1579, "lines": 358},
+            {"url": "http://target.com/ftp/.env", "status": 403, "length": 0, "words": 1, "lines": 1},
+            {"url": "http://target.com/assets", "status": 301, "length": 0, "words": 1, "lines": 1}]})
+        self.assertEqual([v for _, v, _ in _parse(parsers.ffuf, text)],
+                         ["http://target.com/ftp", "http://target.com/ftp/.env", "http://target.com/assets"])
+        # feroxbuster names the field content_length
+        ferox = self._ferox(("http://target.com/exoops", 200)).replace('"content_length": 10', '"content_length": 0')
+        self.assertEqual(_parse(parsers.feroxbuster, ferox), [])
 
     def test_feroxbuster_wildcard_lines_are_skipped(self):
         line = json.dumps({"type": "response", "url": "http://target.com/anything", "status": 200,
@@ -319,6 +402,48 @@ class TestToolTemplates(unittest.TestCase):
             self.assertIn(res["rc"], spec["ok_exit_codes"], res)      # 1 = found something
             rows = parsers.parse("dalfox", d / "out.jsonl")
         self.assertEqual([(x["type"], x["param"]) for _, _, x in rows][:1], [("V", "q")])
+
+    @unittest.skipUnless(shutil.which("jsluice"), "jsluice not installed")
+    def test_jsluice_strings_find_the_bare_api_paths(self):
+        # neither of the first two is reported by `jsluice urls`: no host, no
+        # extension, no parameter
+        class Handler(_Quiet):
+            def do_GET(self):
+                self._send(b'host=this.hostServer+`/api/Users`; this.http.get("/rest/admin"); go("/login")',
+                           "application/javascript")
+
+        with _local_server(Handler) as base, tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "js.txt").write_text(f"{base}/app/main.js\n")
+            spec, res = _run_template("jsluice-strings",
+                                      {"infile": str(d / "js.txt"), "outfile": str(d / "out.json")}, d)
+            self.assertEqual(res["rc"], 0, res)
+            rows = parsers.parse("jsluice-strings", d / "out.json")
+        self.assertEqual(sorted(v for _, v, _ in rows), [f"{base}/api/Users", f"{base}/rest/admin"])
+
+    @unittest.skipUnless(shutil.which("xnLinkFinder"), "xnLinkFinder not installed")
+    def test_xnlinkfinder_reads_its_list_without_a_terminal_and_names_both_outputs(self):
+        # given `-i` and no terminal on stdin it read an empty stdin, wrote nothing
+        # and exited 0; its parameters file defaulted to parameters.txt in the cwd
+        class Handler(_Quiet):
+            def do_GET(self):
+                self._send(b'var a = "/api/v2/items?limit=10";', "application/javascript")
+
+        with _local_server(Handler) as base, tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "js.txt").write_text(f"{base}/main.js\n")
+            cwd = Path.cwd()
+            os.chdir(d)
+            try:
+                subs = {"infile": str(d / "js.txt"), "outfile": str(d / "out.txt"),
+                        "params": str(d / "params.txt"), "domain": "127.0.0.1"}
+                spec, res = _run_template("xnLinkFinder", subs, d)
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(res["rc"], 0, res)
+            self.assertEqual((d / "out.txt").read_text().split(), ["/api/v2/items?limit=10"])
+            self.assertTrue((d / "params.txt").exists())
+            self.assertFalse((d / "parameters.txt").exists())
 
 
 if __name__ == "__main__":

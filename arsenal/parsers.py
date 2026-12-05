@@ -1,12 +1,13 @@
 """Parse tool output files into (kind, value, data) tuples. Tolerant of partial output."""
 from __future__ import annotations
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from .candidates import JUNK
+from .candidates import JUNK, STATIC_EXT
 
 
 def _lines(path: Path):
@@ -108,6 +109,54 @@ def jsluice(path: Path):
             yield ("url", u, {"from": "js", "method": obj.get("method"), "type": obj.get("type")})
 
 
+# A string in a JavaScript file that names an endpoint of the app: root-relative,
+# two or more segments, plain path characters. In the Juice Shop bundles 109 strings
+# start with a slash: all 42 API paths have two segments or more (/api/Users,
+# /rest/user/login), as do 7 nested front-end routes, while the rest are
+# single-segment routes (/login, /about) and junk (/10, "/.", "//ipinfo.io").
+_JS_PATH = re.compile(r"/[A-Za-z0-9_.~-]+(?:/[A-Za-z0-9_.~-]+)+/?")
+_JS_QUERY = re.compile(r"[A-Za-z0-9_.~=&%+-]*")
+_JS_EXPR = re.compile(r"\$\{[^}]*\}")
+
+
+def _js_endpoint(value: str) -> str | None:
+    """"/api/Users" → /api/Users; "`${this.hostServer}/rest/products/search?q=${t}`"
+    → /rest/products/search?q=; None for anything that is not a clean path.
+    The value comes as written, quotes included. An expression is dropped: a
+    leading one is the app's base URL (empty unless the API sits on another host),
+    and one inside the path leaves a gap ("/rest/basket/${id}/checkout") that the
+    path rule then refuses, while the parameter of `?q=${t}` is kept."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'`":
+        value = value[1:-1]
+    value = _JS_EXPR.sub("", value)
+    path, sep, query = value.partition("?")
+    # the last check refuses "." and ".." as segments (the empties are the slashes)
+    if (not _JS_PATH.fullmatch(path)
+            or any(s.strip(".") == "" for s in path.split("/") if s)
+            or (sep and not _JS_QUERY.fullmatch(query))):
+        return None
+    return f"{path}?{query}" if query else path
+
+
+def jsluice_strings(path: Path):
+    """jsluice query -f: one JSON object per string found in a JS file, with the
+    file it came from (filename, matches). `jsluice urls` reports only what looks
+    like a URL — a host, an extension, a parameter — and a single-page app names
+    its API with bare paths instead: 4 results from a 1.2 MB bundle holding 42."""
+    seen = set()
+    for obj in _json_lines(path):
+        file = urlparse(obj.get("filename") or "")
+        if file.scheme not in ("http", "https") or not file.netloc:
+            continue            # a local file name: no host to scope-check the path against
+        endpoint = _js_endpoint((obj.get("matches") or "").strip())
+        if not endpoint or os.path.splitext(endpoint)[1].lower() in STATIC_EXT:
+            continue
+        url = f"{file.scheme}://{file.netloc}{endpoint}"
+        if url not in seen:
+            seen.add(url)
+            yield ("url", url, {"from": "js", "file": obj["filename"]})
+
+
 def xnlink(path: Path):
     for line in _lines(path):
         yield ("url", line, {"from": "js"})
@@ -144,12 +193,18 @@ def arjun(path: Path):
         data = json.loads(path.read_text(encoding="utf-8", errors="ignore") or "{}")
     except json.JSONDecodeError:
         return
-    # `arjun -oJ` writes {url: {"method": "GET|POST|JSON", "params": [...], "headers": {...}}}
+    # `arjun -oJ` writes {url: {"method": "GET|POST|JSON", "params": [...], "headers": {...}}},
+    # one entry per URL: its own parameters first, then the ones arjun found. arjun
+    # also runs on URLs that carry parameters already ("/rest/user/change-password?
+    # current="), where "url?param" would turn a found name into the value of an
+    # existing one (current=new instead of current=&new=).
     for url, found in (data.items() if isinstance(data, dict) else []):
         params = found.get("params") if isinstance(found, dict) else None
-        for p in (params if isinstance(params, list) else []):
-            yield ("param", f"{url}?{p}",
-                   {"url": url, "param": p, "method": found.get("method")})
+        names = list(parse_qs(urlparse(url).query, keep_blank_values=True))
+        names += [p for p in (params if isinstance(params, list) else []) if p not in names]
+        if names:
+            yield ("param", f"{url.split('?', 1)[0]}?" + "&".join(f"{n}=" for n in names),
+                   {"url": url, "params": params or [], "method": found.get("method")})
 
 
 def nuclei(path: Path):
@@ -223,12 +278,18 @@ def nmap(path: Path):
             if state is None or state.get("state") != "open":
                 continue
             svc = port.find("service")
+            # When no fingerprint matches, nmap names the port after its registered
+            # service (method="table"): "www" for 80, "ppp" for 3000. That is the
+            # port number translated, not a detection — Juice Shop showed as "ppp".
+            method = svc.get("method") if svc is not None else None
+            detected = svc is not None and method != "table"
             yield ("service", f"{ip}:{port.get('portid')}", {
                 "ip": ip, "host": names[0] if names else None,
                 "port": port.get("portid"), "proto": port.get("protocol"),
-                "service": svc.get("name") if svc is not None else None,
+                "service": svc.get("name") if detected else None,
                 "product": svc.get("product") if svc is not None else None,
                 "version": svc.get("version") if svc is not None else None,
+                "method": method,
             })
 
 
@@ -238,15 +299,22 @@ def nmap(path: Path):
 # unique) and 35 were malformed-request 400s; ffuf's 62 hits were half query-string
 # wordlist entries landing on the broken front page (500). Kept: success, redirect,
 # 401 and 403 (exists, but login required or listing denied). Dropped: every other
-# status, and paths that are payloads rather than names (traversal strings that the
-# server rejects with 403). The query string is dropped too: a fuzzer tests paths.
+# status, paths that are payloads rather than names (traversal strings that the server
+# rejects with 403), and a success with an empty body: on Juice Shop, a single-page app
+# that answers every unknown path with its index page, ffuf reported 33 such hits
+# spread over the whole run — answers cut off under 40 parallel connections, each of
+# the paths answering like any other when asked by hand. (A 401 or 403 that lost its
+# body is still true: the status says the path exists.) The query string is dropped
+# too: a fuzzer tests paths.
 _FUZZ_KEEP_STATUS = frozenset(range(200, 400)) | {401, 403}
 
 
-def _fuzz_hit(status, url: str):
+def _fuzz_hit(status, url: str, length=None):
     """The URL to store for a ffuf/feroxbuster hit, or None when it is noise.
     Returns the path without its query string or fragment."""
     if status not in _FUZZ_KEEP_STATUS:
+        return None
+    if 200 <= status < 300 and length == 0:
         return None
     p = urlparse(url)
     if not p.netloc or JUNK.search(p.path):
@@ -265,7 +333,7 @@ def ffuf(path: Path):
         return
     seen = set()
     for r in ((data.get("results") if isinstance(data, dict) else None) or []):
-        url = _fuzz_hit(r.get("status"), r.get("url") or "")
+        url = _fuzz_hit(r.get("status"), r.get("url") or "", r.get("length"))
         if url and url not in seen:      # one path, with and without a query string
             seen.add(url)
             yield ("url", url, {"status": r.get("status"), "length": r.get("length"),
@@ -280,7 +348,7 @@ def feroxbuster(path: Path):
     for obj in _json_lines(path):
         if obj.get("type") != "response" or obj.get("wildcard"):
             continue
-        url = _fuzz_hit(obj.get("status"), obj.get("url") or "")
+        url = _fuzz_hit(obj.get("status"), obj.get("url") or "", obj.get("content_length"))
         if url and url not in seen:
             seen.add(url)
             yield ("url", url, {"status": obj.get("status"), "length": obj.get("content_length"),
@@ -292,7 +360,8 @@ PARSERS = {
     "asnmap": asnmap, "subfinder": subs, "amass": subs, "alterx": subs,
     "puredns": resolved, "dnsx": dnsx, "naabu": naabu, "httpx": httpx,
     "gau": urls, "waymore": urls, "urlfinder": urls, "katana": urls,
-    "jsluice": jsluice, "xnLinkFinder": xnlink, "trufflehog": trufflehog,
+    "jsluice": jsluice, "jsluice-strings": jsluice_strings, "xnLinkFinder": xnlink,
+    "trufflehog": trufflehog,
     "arjun": arjun, "nuclei": nuclei, "dalfox": dalfox, "wafw00f": wafw00f,
     "tlsx": tlsx, "ffuf": ffuf, "feroxbuster": feroxbuster, "nmap": nmap,
 }

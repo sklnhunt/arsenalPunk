@@ -9,13 +9,15 @@ import subprocess
 import time
 from pathlib import Path
 
+from .scope import Scope
+
 STAGES = ["passive", "active", "crawl", "discover", "scan"]
 
 # Tools per stage. Overlapping tools are intentional: results are merged+deduped.
 STAGE_TOOLS = {
     "passive":  ["asnmap", "subfinder", "amass", "gau", "waymore", "urlfinder", "trufflehog"],
     "active":   ["alterx", "puredns", "dnsx", "naabu", "nmap", "httpx"],
-    "crawl":    ["katana", "jsluice", "xnLinkFinder"],
+    "crawl":    ["katana", "jsluice", "jsluice-strings", "xnLinkFinder"],
     "discover": ["ffuf", "feroxbuster", "arjun", "wafw00f", "tlsx", "graphw00f", "wpscan"],
     "scan":     ["nuclei", "dalfox"],
 }
@@ -127,10 +129,14 @@ def _stop_amass(proc, port: int) -> bool:
     signal_engine(signal.SIGTERM)
     for _ in range(10):
         if not _listening(port):
-            return True
+            break
         time.sleep(1)
-    signal_engine(signal.SIGKILL)
-    time.sleep(1)
+    else:
+        signal_engine(signal.SIGKILL)
+    try:
+        proc.wait(timeout=5)       # reap it: no zombie left behind for the CLI's lifetime
+    except subprocess.TimeoutExpired:
+        pass
     return not _listening(port)
 
 
@@ -174,8 +180,16 @@ def _amass(eng, out: Path, port: int = AMASS_PORT, startup_wait: int = 60):
 
 
 # ---------------- passive ----------------
+def _private_address(value: str) -> bool:
+    ip = Scope.ip_of(value)
+    return ip is not None and not ip.is_global
+
+
 def passive(eng, log):
-    d = eng.scope_cfg.get("domain")
+    root = (eng.scope_cfg.get("domain") or "").strip()
+    if _private_address(root):
+        log(f"passive: skipped ({root} is a private address: public sources hold nothing for it)")
+        return
     for tool in ("asnmap", "subfinder"):
         out = eng.out(f"{tool}.out")
         res, msg = _run_tool(eng, tool, _cmd(eng, tool), {"outfile": str(out)})
@@ -232,8 +246,8 @@ def _subdomain_targets(eng) -> list[str]:
     return sorted(names | roots)
 
 
-def active(eng, log):
-    subs = _subdomain_targets(eng)
+def _resolve_names(eng, log, subs):
+    """Permute and resolve the names in scope: alterx → puredns, then dnsx."""
     subs_file = eng.out("_subs_in.txt")
     subs_file.write_text("\n".join(subs))
     # permutations -> resolve
@@ -263,13 +277,76 @@ def active(eng, log):
     if msg: log(msg)
     else:
         k, dr = eng.ingest("dnsx", dx); log(f"dnsx: +{k} records/IPs ({dr} dropped)")
-    # naabu port scan on in-scope hosts
-    hosts = eng.store.values("resolved") or subs
+
+
+def _scope_addresses(eng) -> list[str]:
+    """Addresses the engagement itself is scoped to (scope.yaml `domain` set to an
+    IP). They are stored as 'ip' assets found by "scope", so they are found again
+    when a stage is resumed."""
+    return sorted(eng.store.values("ip", tool="scope"))
+
+
+_PORTS = re.compile(r"\d{1,5}(?:-\d{1,5})?(?:,\s*\d{1,5}(?:-\d{1,5})?)*")
+
+
+def _ports_spec(eng) -> str | None:
+    """The ports named in scope.yaml (`ports: [80, 443, 3000-3010]`) as naabu's
+    `-p` argument, or None when it names none. An application on a non-standard
+    port is not among naabu's top 1000. The list is validated: it becomes part of
+    a command line."""
+    ports = eng.scope_cfg.get("ports")
+    if not ports:
+        return None
+    items = [str(p).strip() for p in ports] if isinstance(ports, (list, tuple)) else [str(ports).strip()]
+    spec = ",".join(dict.fromkeys(items))
+    valid = _PORTS.fullmatch(spec) and all(0 < int(n) < 65536 for n in re.findall(r"\d+", spec))
+    if not valid:
+        raise ValueError(f"scope.yaml `ports` must look like [80, 443, 3000-3010]; got {ports!r}")
+    return spec.replace(" ", "")
+
+
+def _each_port(spec: str) -> list[str]:
+    """Expand "3000-3002,80" to ["3000", "3001", "3002", "80"]: a range is naabu's
+    syntax, httpx takes one host:port per line."""
+    out = []
+    for part in spec.split(","):
+        lo, _, hi = part.partition("-")
+        out.extend(str(n) for n in range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def _naabu_command(eng, spec: str | None) -> str:
+    """naabu's command for the ports in `spec` (None: the template as written)."""
+    tmpl = _cmd(eng, "naabu")
+    if spec is None:
+        return tmpl
+    if "-top-ports 1000" not in tmpl:
+        raise ValueError("tools.yaml `naabu` no longer has `-top-ports 1000`, so "
+                         "scope.yaml `ports` cannot be applied to it")
+    return tmpl.replace("-top-ports 1000", f"-p {spec}")
+
+
+def active(eng, log):
+    subs = _subdomain_targets(eng)
+    if subs:
+        _resolve_names(eng, log, subs)
+    else:
+        log("no names in scope: skipping permutation and DNS resolution")
+    try:
+        spec = _ports_spec(eng)
+        nb_cmd = _naabu_command(eng, spec)
+    except ValueError as e:
+        return str(e)        # the stage fails with the reason instead of guessing
+    # naabu port scan on in-scope hosts: names that resolve (or all known names if
+    # none did) plus the addresses the engagement itself is scoped to
+    hosts = sorted(set(eng.store.values("resolved") or subs) | set(_scope_addresses(eng)))
     hosts_file = eng.out("_hosts.txt")
     hosts_file.write_text("\n".join(hosts))
     if eng.active_ok():
         nb = eng.out("naabu.out")
-        res, msg = _run_tool(eng, "naabu", _cmd(eng, "naabu"),
+        if spec:
+            log(f"naabu: scanning ports {spec} (scope.yaml) instead of its top 1000")
+        res, msg = _run_tool(eng, "naabu", nb_cmd,
                              {"infile": str(hosts_file), "outfile": str(nb)})
         if msg: log(msg)
         else:
@@ -278,8 +355,17 @@ def active(eng, log):
         _nmap_from_naabu(eng, log)
     else:
         log("naabu/nmap: skipped (stealth profile)")
-    # httpx web probe: bare hosts (80/443) + every host:port naabu found open
-    probe = set(hosts) | {r["value"] for r in eng.store.rows("port")}
+    # httpx web probe: every host:port naabu found open. Without a port list in
+    # scope.yaml the bare hosts go in as well (their 80/443). With one, naabu has
+    # looked at exactly those ports — unless the profile skips naabu, and then the
+    # named ports are where the app is expected.
+    probe = {r["value"] for r in eng.store.rows("port")}
+    if not spec:
+        probe |= set(hosts)
+    elif not eng.active_ok():
+        for host in hosts:
+            netloc = f"[{host}]" if ":" in host else host       # IPv6 literal
+            probe.update(f"{netloc}:{p}" for p in _each_port(spec))
     probe_in = eng.out("_httpx_in.txt")
     probe_in.write_text("\n".join(sorted(probe)))
     hx = eng.out("httpx.out")
@@ -332,15 +418,17 @@ def crawl(eng, log):
     else:
         log("katana: skipped (stealth)")
     # JS analysis over collected JS files: one per distinct path (archives hold dozens
-    # of cache-buster variants of the same file)
+    # of cache-buster variants of the same file). jsluice-strings is the pass that
+    # finds an SPA's bare API paths; `params` names xnLinkFinder's second output file
     urls = eng.store.values("url") + eng.store.values("live")
     js = sorted({u.split("?")[0] for u in urls if u.split("?")[0].endswith(".js")})
     if js:
         js_file = eng.out("_js.txt"); js_file.write_text("\n".join(js))
-        for tool in ("jsluice", "xnLinkFinder"):
+        for tool in ("jsluice", "jsluice-strings", "xnLinkFinder"):
             out = eng.out(f"{tool}.out")
             res, msg = _run_tool(eng, tool, _cmd(eng, tool),
-                                 {"infile": str(js_file), "outfile": str(out)})
+                                 {"infile": str(js_file), "outfile": str(out),
+                                  "params": str(eng.out(f"{tool}.params.txt"))})
             if msg: log(msg); continue
             k, dr = eng.ingest(tool, out); log(f"{tool}: +{k} endpoints from JS")
     else:
@@ -355,8 +443,10 @@ def discover(eng, log):
         return "no live hosts to discover content on (run the active stage first)"
     if not eng.active_ok():
         log("discover: skipped entirely (stealth profile)"); return
+    from .candidates import candidates
     tech_by_host = {r["value"]: [t.lower() for t in (r["data"].get("tech") or [])]
                     for r in eng.store.rows("live")}
+    parameterised = candidates(eng).get("params", [])
     for host in live[:30]:  # bound
         safe = host.replace("://", "_").replace("/", "_").replace(":", "_")
         # content discovery: ffuf + feroxbuster (overlap on purpose, so both always run)
@@ -370,10 +460,17 @@ def discover(eng, log):
             if msg: log(msg); continue
             k, dr = eng.ingest(tool, out)
             log(f"{tool}: +{k} paths found on {host} ({dr} out-of-scope dropped)")
-        # params
-        out = eng.out(f"arjun_{safe}.json")
-        _run_tool(eng, "arjun", _cmd(eng, "arjun"), {"target": host, "outfile": str(out)}, 900)
-        eng.ingest("arjun", out, scope_filter=False)
+        # params: the front page, then the parameterised endpoints known for this host.
+        # On both real targets the front page alone gave nothing — a 500 on one; on a
+        # single-page app the index takes no parameters by construction — while arjun
+        # finds the parameter on the SPA's API (/rest/products/search → q).
+        found = 0
+        targets = [host] + [u for u in parameterised if u.startswith(f"{host}/")][:25]  # bound
+        for i, target in enumerate(targets):
+            out = eng.out(f"arjun_{safe}.json" if not i else f"arjun_{safe}_{i}.json")
+            _run_tool(eng, "arjun", _cmd(eng, "arjun"), {"target": target, "outfile": str(out)}, 900)
+            found += eng.ingest("arjun", out, scope_filter=False)[0]
+        log(f"arjun: {found} parameter(s) on {len(targets)} URL(s)")
         # waf + tls
         _run_tool(eng, "wafw00f", _cmd(eng, "wafw00f"),
                   {"target": host, "outfile": str(eng.out(f"waf_{safe}.json"))}, 300)
@@ -445,6 +542,8 @@ def run_stage(eng, stage: str, log, force: bool = False) -> bool:
     _LOG = log
     if eng.store.stage_status(stage) == "done" and not force:
         log(f"[{stage}] already done — use --force to re-run"); return True
+    if eng.store.stage_status(stage) == "running":
+        log(f"[{stage}] the last run did not finish (stopped or killed); running it again")
     eng.store.mark_stage(stage, "running")
     eng.store.set_meta("profile", eng.profile_name)   # what the report should state
     log(f"=== stage: {stage} ({eng.profile_name}) ===")

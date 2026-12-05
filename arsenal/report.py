@@ -61,6 +61,19 @@ def build_markdown(eng) -> str:
             if len(items) > 40:
                 L.append(f"- … {len(items) - 40} more in `candidates/{bucket}.txt`")
             L += ["", f"Every URL per pattern: `candidates/{bucket}_all.txt`", ""]
+    # what the fuzzers found that no hint claims. It exists — that is what a fuzzer
+    # proves — and it is in no list above: on Juice Shop /ftp (an open directory
+    # listing) and /metrics (Prometheus metrics) were in the store and nowhere else.
+    listed = {u for items in cand.values() for u in items}
+    fuzzed = [r for r in eng.store.rows("url")
+              if {"ffuf", "feroxbuster"} & set(r["tools"]) and r["value"] not in listed]
+    if fuzzed:
+        fuzzed.sort(key=lambda r: (r["data"].get("status") != 200, r["value"]))
+        L += ["", "## Found by content discovery", "", "| URL | Status | Found by |", "| --- | --- | --- |"]
+        for r in fuzzed[:60]:
+            L.append(f"| `{r['value']}` | {r['data'].get('status', '')} | {', '.join(r['tools'])} |")
+        if len(fuzzed) > 60:
+            L += ["", f"… {len(fuzzed) - 60} more are in the store (`assets.db`, kind `url`)."]
     # secrets
     secs = eng.store.rows("secret")
     if secs:

@@ -58,5 +58,39 @@ class TestCidrScope(unittest.TestCase):
         self.assertEqual(drop, ["evil.com"])
 
 
+class TestAddressScope(unittest.TestCase):
+    """An engagement can be scoped to an address (a lab app on 172.24.77.67:3000):
+    it is the target itself, in scope from the start, with no names to enumerate."""
+
+    def test_the_address_is_in_scope_from_the_start(self):
+        s = Scope({"domain": "172.24.77.67"})
+        self.assertTrue(s.allows("172.24.77.67"))
+        self.assertTrue(s.allows("http://172.24.77.67:3000/#/login"))
+
+    def test_it_is_not_a_name_to_enumerate(self):
+        # `arsenal init` on a domain lists it bare and under the wildcard; older
+        # engagements scoped to an address were written the same way
+        s = Scope({"domain": "172.24.77.67",
+                   "in_scope": {"domains": ["172.24.77.67", "*.172.24.77.67"]}})
+        self.assertEqual(s.in_domains, [])
+        self.assertTrue(s.allows("172.24.77.67"))
+
+    def test_other_addresses_stay_out(self):
+        s = Scope({"domain": "172.24.77.67"})
+        self.assertFalse(s.allows("172.24.77.68"))
+        self.assertFalse(s.allows("http://172.24.77.68/admin"))
+
+    def test_ipv6_address(self):
+        s = Scope({"domain": "::1"})
+        self.assertTrue(s.allows("http://[::1]:3000/"))
+        self.assertFalse(s.allows("::2"))
+
+    def test_filter_keeps_the_target_urls(self):
+        s = Scope({"domain": "172.24.77.67"})
+        keep, drop = s.filter(["http://172.24.77.67:3000/api", "http://172.24.77.68/"])
+        self.assertEqual(keep, ["http://172.24.77.67:3000/api"])
+        self.assertEqual(drop, ["http://172.24.77.68/"])
+
+
 if __name__ == "__main__":
     unittest.main()

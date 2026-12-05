@@ -120,11 +120,43 @@ jsluice:
       while read -r u; do jsluice urls -u -R "$u" "$u"; done
       < '{infile}' > '{outfile}'
 
+jsluice-strings:
+  bin: jsluice
+  aggregates: js
+  # The string literals of a JS file that are paths: how a single-page app names
+  # its API ("/api/Users", "/rest/admin"). `jsluice urls` reports what looks like a
+  # URL — a host, an extension, a parameter — so on a 1.2 MB bundle holding 42 API
+  # paths it returned the 4 chunk imports and nothing else. One run per JS URL;
+  # `-f` keeps the file in each line, and its origin is what turns a bare path
+  # into a URL the scope guard can check (parsers.py: jsluice_strings).
+  commands:
+    - >-
+      while read -r u; do jsluice query
+      -q '(string) @matches (template_string) @matches' -f "$u"; done
+      < '{infile}' > '{outfile}'
+
 xnLinkFinder:
   bin: xnLinkFinder
   aggregates: js
+  # Disabled after the first run on a single-page app (Juice Shop), for three
+  # reasons found on the real tool (v8.2):
+  #  - It never ran inside arsenal. The tool takes its input from -i only when
+  #    stdin is a terminal; given anything else it reads stdin instead. A tool run
+  #    by arsenal has no terminal, so it read an empty stdin, wrote nothing and
+  #    exited 0 — on every target.
+  #  - Run properly (the list piped in, as below), it prints its links relative
+  #    ("/rest/admin"), with no host, so the scope guard drops all of them. Making
+  #    them absolute needs -sp, which confirms each link with a request, 25 threads
+  #    deep and with no rate limit unless -p and -rl are set too.
+  #  - Its "parameters" file lists path segments and variable names, and its links
+  #    need an extension or a query string: 5 results on Juice Shop, where the two
+  #    jsluice passes find the 42 API paths.
+  # The command below is the working form, in case it is re-enabled: input through
+  # a pipe, and both output files named (its parameters file otherwise defaults to
+  # parameters.txt in the current directory).
+  disabled: "adds nothing over jsluice on an SPA and cannot scope its own output (see the comment)"
   commands:
-    - "xnLinkFinder -i {infile} -o {outfile} -sf {domain}"
+    - "cat '{infile}' | xnLinkFinder -o '{outfile}' -op '{params}' -ow -sf {domain}"
 
 trufflehog:
   bin: trufflehog
@@ -155,8 +187,10 @@ arjun:
   bin: arjun
   aggregates: params
   sends_traffic: true
+  # --rate-limit: arjun 2.2.7 has the option, and without it the only brake on it is
+  # the thread count — it ignored the engagement's rate ceiling.
   commands:
-    - "arjun -u {target} -oJ {outfile} -t {threads}"
+    - "arjun -u {target} -oJ {outfile} -t {threads} --rate-limit {rate}"
 
 wafw00f:
   bin: wafw00f

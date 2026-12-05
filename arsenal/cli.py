@@ -10,6 +10,7 @@ from . import config, pipeline
 from .engagement import Engagement
 from . import integrations, report as report_mod
 from .candidates import write_candidates
+from .scope import Scope
 
 app = typer.Typer(add_completion=False, help="Scope-aware recon/enum orchestrator.")
 con = Console()
@@ -32,15 +33,14 @@ domain: {domain}
 github_org:            # optional, e.g. acme-inc (enables trufflehog)
 
 in_scope:
-  domains:
-    - {domain}
-    - "*.{domain}"
+  domains:{domains}
   cidrs: {cidrs}      # bare IPs are OUT of scope unless listed here (or resolved from in-scope domains)
 
 out_of_scope:
-  domains: []          # e.g. status.{domain}, third-party SaaS
+  domains: []          # e.g. {out_example}, third-party SaaS
   cidrs: []
 
+{ports}
 rate_limit: 100        # hard ceiling (req/s); profiles may go lower, never higher
 # wordlist:            # override the profile wordlist if you want
 # resolvers:           # path to a trusted resolvers list
@@ -55,15 +55,27 @@ tracker: {tracker}     # path to your Excel tracker for `arsenal sync`
 @app.command()
 def init(name: str, domain: str = typer.Option(..., "--domain", "-d"),
          cidr: list[str] = typer.Option(None, "--cidr"),
+         ports: list[int] = typer.Option(None, "--ports"),
          tracker: str = typer.Option("", "--tracker")):
-    """Create a new engagement folder and scope.yaml."""
+    """Create a new engagement folder and scope.yaml. --domain may be an address."""
     d = config.engagement_dir(name)
     if (d / "scope.yaml").exists():
         con.print(f"[yellow]engagement '{name}' already exists at {d}[/yellow]"); raise typer.Exit(1)
     d.mkdir(parents=True, exist_ok=True)
+    if Scope.ip_of(domain):
+        domains = f"\n    - {domain}    # an address: the target itself, it has no subdomains"
+    else:
+        domains = f'\n    - {domain}\n    - "*.{domain}"'
     cidrs = "[" + ", ".join(f'"{c}"' for c in (cidr or [])) + "]"
+    if ports:
+        ports_line = (f"ports: [{', '.join(str(p) for p in ports)}]"
+                      "   # only these ports are scanned (otherwise naabu's top 1000)")
+    else:
+        ports_line = "# ports: [80, 443, 8080]  # when the app is not on 80/443, e.g. [3000] for a lab app"
+    out_example = "10.0.0.6" if Scope.ip_of(domain) else f"status.{domain}"
     (d / "scope.yaml").write_text(SCOPE_TEMPLATE.format(
-        domain=domain, cidrs=cidrs, tracker=tracker or '""'))
+        domain=domain, domains=domains, cidrs=cidrs, ports=ports_line,
+        out_example=out_example, tracker=tracker or '""'))
     con.print(f"[green]created[/green] {d}")
     con.print(f"edit [bold]{d/'scope.yaml'}[/bold], then run: arsenal run {name}")
 
@@ -149,8 +161,12 @@ def sync(name: str):
 
 
 @app.command()
-def burp(name: str, proxy: str = typer.Option("http://127.0.0.1:8080", "--proxy")):
-    """Feed live hosts + candidate URLs through Burp."""
+def burp(name: str,
+         proxy: str = typer.Option("http://127.0.0.1:8080", "--proxy",
+                                   help="Burp's listener as reachable from WSL")):
+    """Feed live hosts + candidate URLs through Burp. From WSL in NAT mode Burp on
+    Windows is not on 127.0.0.1: pass the Windows host's address, and make Burp
+    listen on all interfaces."""
     eng = _eng(name)
     integrations.burp_feed(eng, _log, proxy=proxy)
     eng.close()

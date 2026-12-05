@@ -5,12 +5,15 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 # ---------------- Excel tracker sync ----------------
 def sync_tracker(eng, tracker_path: Path, log):
     """Mark the Recon sheet rows In Progress and drop evidence paths in Notes.
-    Pass/Fail stays the tester's decision — we never set those."""
+    Pass/Fail stays the tester's decision — we never set those.
+    The tracker is the tester's deliverable and this rewrites it in place, so the
+    file as it was before this sync is kept beside it as <name>.bak.xlsx."""
     try:
         from openpyxl import load_workbook
     except ImportError:
@@ -25,8 +28,6 @@ def sync_tracker(eng, tracker_path: Path, log):
             target = wb[name]; break
     if target is None:
         log("tracker: no Recon sheet found"); return
-    counts = eng.store.counts()
-    done = counts.get("live", 0) > 0
     touched = 0
     # columns: A ID, H Status, K Notes (matches the tracker we built)
     for row in target.iter_rows(min_row=2):
@@ -37,14 +38,24 @@ def sync_tracker(eng, tracker_path: Path, log):
             touched += 1
         if not notes_cell.value:
             notes_cell.value = f"arsenal recon: {eng.dir}/recon (see recon_report.md)"
-    wb.save(tracker_path)
-    log(f"tracker: updated {touched} Recon rows in {tracker_path.name}")
+    backup = tracker_path.with_name(f"{tracker_path.stem}.bak{tracker_path.suffix}")
+    try:
+        shutil.copy2(tracker_path, backup)
+        wb.save(tracker_path)
+    except OSError as e:       # PermissionError when the workbook is open in Excel
+        log(f"tracker: could not write {tracker_path.name} ({e.strerror or e}); is it open in Excel?")
+        return
+    log(f"tracker: updated {touched} Recon rows in {tracker_path.name} "
+        f"(the file as it was before: {backup.name})")
 
 
 # ---------------- Burp feed ----------------
 def burp_feed(eng, log, proxy="http://127.0.0.1:8080"):
-    """Push live hosts + candidate URLs through Burp so the site map fills.
-    Uses curl via the proxy; requires Burp's proxy listener reachable from WSL."""
+    """Push live hosts + candidate URLs through Burp so the site map fills: one plain
+    GET per URL, sent to the proxy whatever the environment's proxy variables say.
+    Requires Burp's listener reachable from WSL — in WSL's default NAT mode that is
+    the Windows host's address, not 127.0.0.1, and Burp must listen on all interfaces."""
+    import urllib.error
     import urllib.request
     urls = list(dict.fromkeys(eng.store.values("live") + eng.store.values("url")))
     from .candidates import candidates
@@ -53,17 +64,31 @@ def burp_feed(eng, log, proxy="http://127.0.0.1:8080"):
     urls = list(dict.fromkeys(urls))[:2000]
     if not urls:
         log("burp: no urls to feed (run recon first)"); return
-    handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    opener = urllib.request.build_opener(handler)
+    # ProxyHandler({}): the default handler applies http_proxy / no_proxy from the
+    # environment. The proxy is set on each request instead, so nothing bypasses Burp.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    p = urlparse(proxy)
     ok = fail = 0
     for u in urls:
+        req = urllib.request.Request(u, headers={"User-Agent": "arsenal-burp-feed"})
+        req.set_proxy(p.netloc, p.scheme)
         try:
-            req = urllib.request.Request(u, headers={"User-Agent": "arsenal-burp-feed"})
-            opener.open(req, timeout=8).read(1)
+            with opener.open(req, timeout=8) as resp:
+                resp.read(1)
             ok += 1
+        except urllib.error.HTTPError as e:
+            # 4xx/5xx from the target means the proxy passed the request on and the
+            # URL is in the site map. Only the proxy's own answers are failures.
+            if e.code in (407, 502, 504):
+                fail += 1
+            else:
+                ok += 1
         except Exception:  # noqa: BLE001
             fail += 1
     log(f"burp: fed {ok} urls through {proxy} ({fail} failed)")
+    if not ok:
+        log("burp: nothing went through — is Burp's listener reachable from WSL? (default NAT "
+            "mode: the Windows host's address, not 127.0.0.1; Burp must bind to all interfaces)")
 
 
 # ---------------- Claude Code triage ----------------

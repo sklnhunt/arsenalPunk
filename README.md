@@ -43,6 +43,25 @@ Everything lands in `~/engagements/acme/`: `recon/` (raw tool output),
 `assets.db` (merged results), `candidates/` (per-bug-class URL lists),
 `recon_report.md` / `.html`, `activity.log`, and `out_of_scope.log`.
 
+### An application on an address and port (labs, internal hosts)
+
+```bash
+arsenal init lab --domain 172.24.77.67 --ports 3000     # or edit scope.yaml
+arsenal run lab --profile quick
+```
+
+The scope's `domain` may be an address. It is then the target itself: in scope
+from the start, with no names to enumerate. The passive stage is skipped for a
+private address (public sources hold nothing for it).
+
+`ports` in `scope.yaml` (`ports: [80, 443, 8080]`; ranges like `3000-3010` are
+allowed) names the ports naabu scans **instead of its top 1,000**. Without it an
+application on port 3000 is never found. httpx then probes the ports naabu found
+open — or, under `stealth`, which skips naabu, the named ports themselves.
+
+A stage that is stopped or killed mid-run is left as `running`; the next run says
+so and runs it again.
+
 ## Stages
 
 `passive → active → crawl → discover → scan`
@@ -56,8 +75,8 @@ so it is not skipped, and `arsenal run` exits with code 1.
 |---|---|
 | passive | asnmap · subfinder+amass · gau+waymore+urlfinder · trufflehog (if `github_org`) |
 | active | alterx→puredns · dnsx · naabu→nmap · httpx |
-| crawl | katana (seeded from known endpoints) · jsluice+xnLinkFinder |
-| discover | ffuf+feroxbuster · arjun · wafw00f · tlsx · graphw00f · wpscan (tech-routed) |
+| crawl | katana (headless; seeded from known endpoints) · jsluice (URLs) + jsluice-strings (bare API paths) on JS |
+| discover | ffuf+feroxbuster · arjun (front page + parameterised endpoints) · wafw00f · tlsx · graphw00f · wpscan (tech-routed) |
 | scan | nuclei · dalfox (on every parameterised endpoint) |
 
 **amass v5** works differently from the other tools: `amass enum` has a *collection
@@ -65,6 +84,14 @@ engine* (a daemon on port 4000) collect into amass's own database, and `amass su
 prints the names found. arsenal runs both in order and looks after the engine: it
 starts one only when none is running, and stops the one it started. An engine that
 was already running is left alone. amass binds port 4000 on **every interface**.
+
+**JS analysis makes two passes** over each script file. `jsluice urls` reports what
+looks like a URL — a host, an extension, a parameter. `jsluice-strings` reads the
+string literals that are paths of two or more segments, which is how a single-page
+app names its API: on Juice Shop the first pass returned 4 chunk imports from a
+1.2 MB bundle, the second the 42 API paths (`/api/Users`, `/rest/admin`).
+xnLinkFinder is disabled in `config/tools.yaml`; the reasons are in the comment
+there.
 
 ## Profiles
 
@@ -80,8 +107,13 @@ Two things to know about what a profile does *not* change:
   technology tags on the first real target and so executed 61 of 7,621 loaded
   templates. Broader template sets per profile are on the roadmap.
 - Content discovery stores a hit only when it is an endpoint: a success, redirect,
-  401 or 403, and not a traversal payload. 404 and 400 pages and 500s from a broken
-  front page are dropped. The raw tool output keeps everything.
+  401 or 403, with a body, and not a traversal payload. 404 and 400 pages and 500s
+  from a broken front page are dropped. The raw tool output keeps everything.
+- **arjun looks for parameters on the front page and then on up to 25 parameterised
+  endpoints already known for that host.** On both real targets the front page alone
+  gave nothing — a 500 on one, and a single-page app's index takes no parameters by
+  construction — while on the SPA's API it found 27, including a hidden `new` on
+  `/rest/user/change-password?current=`.
 
 ## Scope (safety)
 
@@ -89,9 +121,13 @@ Two things to know about what a profile does *not* change:
 written to `out_of_scope.log` and never scanned. CDN/cloud IPs are scoped by
 hostname, not range. Edit in/out domains and CIDRs there.
 
-A bare IP address is **out of scope unless** it is covered by `in_scope.cidrs` or
-arsenal resolved it itself from an in-scope domain during the run. An IP-literal
-URL harvested from public archives is therefore dropped, never scanned.
+A bare IP address is **out of scope unless** it is covered by `in_scope.cidrs`, it
+is the address the engagement is scoped to (`domain: 172.24.77.67`), or arsenal
+resolved it itself from an in-scope domain during the run. An IP-literal URL
+harvested from public archives is therefore dropped, never scanned.
+
+Candidate lists also leave out what no tester can work with: real-time transport
+handshakes (`socket.io/` polling: a new URL per poll), static files, and archive junk.
 
 If a tool hits its time limit, the runner kills the tool's whole process group, so
 no scanner keeps sending traffic after the stage has moved on.
@@ -99,9 +135,15 @@ no scanner keeps sending traffic after the stage has moved on.
 ## Optional integrations
 
 - `arsenal burp acme` — feed live hosts + candidate URLs through Burp (default
-  `127.0.0.1:8080`) so the site map fills before manual work.
+  `127.0.0.1:8080`) so the site map fills before manual work. One plain GET per
+  URL, always through the proxy (`no_proxy` does not bypass it). A 4xx from the
+  target counts as fed: Burp has it. **From WSL in the default NAT mode, Burp on
+  Windows is not on 127.0.0.1** — pass `--proxy http://<windows-host-ip>:8080` and
+  make Burp's listener bind to all interfaces.
 - `arsenal sync acme` — set Recon rows to *In Progress* and add evidence paths in
   the tracker. **Never touches Status=Pass/Fail or Severity — those stay yours.**
+  The tracker is rewritten in place; the file as it was before the sync is kept
+  beside it as `<name>.bak.xlsx`.
 - `arsenal triage acme` — Claude Code ranks targets and suggests tests. **Only
   runs when `ai.allowed: true` in scope.yaml.** Sends summarised recon (not raw
   secret values) to the model, so enable only with client approval.
@@ -133,8 +175,10 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
 Parser tests use the output shapes of the tool versions installed on this machine.
-Two of them run the real `tools.yaml` commands for jsluice and dalfox against a
-throwaway web server on 127.0.0.1, and are skipped when the tool is not installed.
+Three of them run the real `tools.yaml` commands for jsluice (both passes) and
+dalfox against a throwaway web server on 127.0.0.1, and a fourth runs xnLinkFinder's
+command; each is skipped when its tool is not installed. The tracker sync and the
+Burp feed are tested against a generated workbook and a recording proxy.
 
 ## Layout
 

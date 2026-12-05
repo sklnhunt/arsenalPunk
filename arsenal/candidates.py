@@ -46,8 +46,14 @@ ADMIN_HINTS = {"admin", "administrator", "manage", "management", "dashboard", "c
 # scanned target such archive entries dominate the harvest (.txt/.html added after
 # 201 of 210 remaining "patterns" on testasp.vulnweb.com were /t/fit.txt?… variants).
 STATIC_EXT = {".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff",
-              ".woff2", ".ttf", ".eot", ".map", ".mp4", ".mp3", ".webp", ".pdf", ".zip",
-              ".swf", ".bmp", ".tif", ".tiff", ".txt", ".html", ".htm"}
+              ".woff2", ".ttf", ".eot", ".map", ".mp4", ".mp3", ".webp", ".avif", ".pdf",
+              ".zip", ".swf", ".bmp", ".tif", ".tiff", ".txt", ".html", ".htm"}
+
+# Real-time transport handshakes (socket.io's polling fallback and its likes). Every
+# poll is a new URL — a timestamp, a session id — and none of it is a parameter to
+# test: a headless crawl of Juice Shop produced 14 of them, and they took two of the
+# four places in params.txt.
+TRANSPORT = re.compile(r"/(?:socket\.io|engine\.io|sockjs|signalr|hub)/", re.I)
 
 # signs that a URL carries an old payload rather than real app structure
 JUNK = re.compile(r"[<>\"'`(){}\\]|%3c|%3e|%3f|%22|%27|%28|%29|%7b|%7d|%5c|%00"
@@ -143,7 +149,7 @@ def crawl_seeds(eng, live: list[str]) -> list[str]:
     seeds, seen = [], set()
     for u in sorted(eng.store.values("url")):
         p = urlparse(u)
-        if p.query or JUNK.search(u) or CONTROL.search(u):
+        if p.query or JUNK.search(u) or CONTROL.search(u) or TRANSPORT.search(p.path):
             continue
         if os.path.splitext(p.path)[1] in STATIC_EXT or not _plausible_endpoint_path(p.path):
             continue
@@ -184,6 +190,8 @@ def _analyze(eng) -> dict:
             continue
         if not p.netloc or CONTROL.search(u) or any(_bad_param(k) for k in params):
             continue        # never a real URL of this app: kept out of every list
+        if TRANSPORT.search(p.path):
+            continue        # a fresh URL per poll, nothing in it to test
         path = (p.path or "/").lower()
         if os.path.splitext(path)[1] in STATIC_EXT:
             continue

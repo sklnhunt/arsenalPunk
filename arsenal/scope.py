@@ -20,20 +20,36 @@ class Scope:
     IPs are opt-in: a bare IP (e.g. an IP-literal URL harvested from archives)
     is in scope only when covered by in_scope.cidrs, or when it was resolved
     from an in-scope domain during this engagement (see register_ip()).
+
+    An engagement can also be scoped to an address instead of a name:
+        domain: 172.24.77.67
+    There are no subdomains of an address, so it is simply the target itself:
+    in scope from the start, and not listed among the names to enumerate.
     """
 
     def __init__(self, scope_cfg: dict):
         ins = (scope_cfg.get("in_scope") or {})
         out = (scope_cfg.get("out_of_scope") or {})
-        root = scope_cfg.get("domain")
+        root = (scope_cfg.get("domain") or "").strip()
         self.in_domains = list(ins.get("domains") or [])
         if root and not self.in_domains:
             self.in_domains = [root, f"*.{root}"]
+        # IPs the pipeline resolved from in-scope names during this engagement, plus
+        # any address the engagement itself is scoped to (see the class docstring)
+        self.known_ips: set = set()
+        if root and self.ip_of(root):
+            self.register_ip(root)
+        names = []
+        for pattern in self.in_domains:
+            base = pattern[2:] if pattern.startswith("*.") else pattern
+            if self.ip_of(base):
+                self.register_ip(base)
+            else:
+                names.append(pattern)
+        self.in_domains = names
         self.out_domains = list(out.get("domains") or [])
         self.in_cidrs = [ipaddress.ip_network(c, strict=False) for c in (ins.get("cidrs") or [])]
         self.out_cidrs = [ipaddress.ip_network(c, strict=False) for c in (out.get("cidrs") or [])]
-        # IPs the pipeline resolved from in-scope domains during this engagement
-        self.known_ips: set = set()
 
     @staticmethod
     def _host_of(value: str) -> str:
@@ -51,9 +67,11 @@ class Scope:
             return host == base or host.endswith("." + base)
         return host == pattern
 
-    def _is_ip(self, host: str):
+    @staticmethod
+    def ip_of(value: str):
+        """The IPv4/IPv6Address when `value` is an IP literal, else None."""
         try:
-            return ipaddress.ip_address(host)
+            return ipaddress.ip_address(value.strip())
         except ValueError:
             return None
 
@@ -70,7 +88,7 @@ class Scope:
         host = self._host_of(value)
         if not host:
             return False
-        ip = self._is_ip(host)
+        ip = self.ip_of(host)
         # explicit exclusions win
         if ip is not None:
             if any(ip in c for c in self.out_cidrs):

@@ -20,6 +20,9 @@ class Engagement:
         self.profile_name = profile
         self.profile = profiles[profile]
         self.store = Store(self.dir / "assets.db")
+        # an engagement scoped to an address keeps it as an 'ip' asset found by "scope"
+        for ip in sorted(self.scope.known_ips, key=str):
+            self.store.add("ip", str(ip), "scope")
         self.runner = Runner(self.dir, dry_run=dry_run)
         for sub in ("recon", "scans", "evidence", "loot"):
             (self.dir / sub).mkdir(parents=True, exist_ok=True)
