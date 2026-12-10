@@ -103,7 +103,7 @@ arsenal status | candidates | report | burp [--proxy <url>] | sync | triage | up
 `disabled`. `config/profiles.yaml`: `rate`, `threads`, `wordlist`, `katana_depth`, `fuzz_depth`.
 
 ### 1.5 Git repo and tests
-`~/pentestArsenal` is a git repo (branch `main`): code, config/, tests/, README, this file.
+`~/pentestArsenal` is a git repo (branch `main`): code, config/, tests/, README, ROADMAP, this file.
 Wordlists, cloned tool repos, ARTEX, jars and backups are gitignored.
 Tags: `v1.1.0` (as shipped) → `v1.2.0` (scope hardening) → `v1.3.0` (real-data fixes) →
 `v1.4.0` (addresses, ports, JS endpoints).
@@ -325,7 +325,7 @@ would have shown them.
 - [ ] `arsenal burp` against a real Burp listener
 - [ ] `arsenal triage` with `ai.allowed: true` (a decision per engagement)
 - [ ] A complete feroxbuster run at depth 1 on a target
-- [ ] v1.5 items below
+- [ ] The v1.5 items in [ROADMAP.md](ROADMAP.md)
 
 ---
 
@@ -363,34 +363,7 @@ Read this before trusting a "0 findings" or an empty list.
 
 ## 8. Roadmap
 
-### v1.5 — close the gaps the runs exposed
-- **`arsenal doctor` checks tool versions** against the ones each template and parser was
-  validated with (a `validated_with` version per tool in `tools.yaml`).
-- **nuclei template sets per profile**: automatic for `quick`; exposures / misconfig /
-  default-login / takeover tags for `standard`; full set for `deep`. Run it on the known
-  endpoints as well as on the hosts. Decide how `info` findings are shown: the product name is
-  recon, not a vulnerability, and today it is thrown away.
-- **Re-run a single tool** without re-running its stage (`arsenal run <name> --tool <t>`). The
-  Juice Shop discover stage had to be finished by hand after the restart.
-- **Feed `arsenal burp` clean URLs** (candidates + filtered store), not everything.
-- **API endpoints with their methods**: jsluice `urls` reports methods; the strings pass could
-  pair a path with the `get`/`post` call that carries it.
-- **Parallel passive stage**; time caps for amass and waymore in `quick`.
-- dnsreaper (subdomain takeover), `jsluice secrets` mode, theHarvester.
-
-### v1.6 — external intelligence (new `surface` stage)
-- Shodan / Censys / Netlas by domain and CIDR; keys in `~/.config/arsenal/keys.yaml`, outside the repo.
-- GitHub code-search dorking across all of GitHub, not only the org (needs a PAT).
-- subfinder API keys; search-engine dork *lists* for manual review (no scraping).
-
-### v1.7 — bug-bounty operating model
-- `arsenal watch`: scheduled re-runs, diff against the store (`first_seen` is already recorded),
-  notifications on new names, ports, parameters and endpoints.
-- VHost / Host-header fuzzing for CDN-fronted targets.
-
-### v2.0 — AI layer (human-in-the-loop)
-- AI as analyst: rank candidates, review JS for auth flows and hidden parameters, map
-  candidates to the tracker's test cases, separate nuclei signal from noise.
-- AI as planner: per-candidate, ready-to-run and in-scope command lines; **the human pulls the trigger.**
-- `ai.allowed` remains the gate for client work; check each program's own AI policy.
-  ARTEX (AGPL) stays a lab experiment.
+Since 10 Dec 2026 the roadmap has its own file, so the plan is not kept in two
+places: [ROADMAP.md](ROADMAP.md). It holds where the project is (stage by stage),
+what does not change, and what comes next — v1.5 close the gaps the runs exposed,
+v1.6 external intelligence, v1.7 the bug-bounty operating model, v2.0 the AI layer.

@@ -1,23 +1,28 @@
 # arsenal — recon & enumeration orchestrator
 
 A scope-aware Python tool that drives the recon/enumeration stage of a web-app
-pentest using the tools you already installed in WSL. It runs overlapping tools
-side by side, merges and de-duplicates their results (tagging each asset with the
-tool that found it), enforces the engagement scope before any tool touches a
-target, logs every command, and produces candidate lists for manual testing.
+pentest using the tools you install yourself. It runs overlapping tools side by
+side, merges and de-duplicates their results (tagging each asset with the tool
+that found it), enforces the engagement scope before any tool touches a target,
+logs every command, and produces candidate lists for manual testing.
 
 **It does recon through light scanning. It does not auto-exploit.** sqlmap,
 ghauri, SSTImap, etc. stay in your hands.
 
-## Install (run inside WSL)
+**State of the project (v1.4.0).** The pipeline has run end to end on two real
+targets, and every command template and output parser has been checked against
+real tool output. What that showed, and what is still not verified, is in
+[STATUS.md](STATUS.md); where it is going is in [ROADMAP.md](ROADMAP.md).
 
-Merge this package into your existing `~/pentestArsenal` so `arsenal/`, `config/`
-and your `wordlists/` sit side by side. Then **editable install** (keeps the
-wordlist/config paths pointing at this folder):
+## Install (inside WSL, or any Linux)
+
+Unpack the folder and do an **editable install** (keeps the wordlist and config
+paths pointing at this folder):
 
 ```bash
-cd ~/pentestArsenal
-pip install -e .               # deps: typer, rich, pyyaml, openpyxl
+cd pentestArsenal
+pip install -e .               # tested on Python 3.12; deps: typer, rich, pyyaml, openpyxl
+arsenal doctor                 # lists every tool and wordlist arsenal needs, and marks what is missing
 ```
 
 `arsenal` then works from any directory; engagements are stored in
@@ -25,14 +30,69 @@ pip install -e .               # deps: typer, rich, pyyaml, openpyxl
 
 > If you prefer an isolated `pipx install .`, set the base dir so it can find
 > `config/` and `wordlists/`:
-> `export ARSENAL_BASE=~/pentestArsenal` (add it to `~/.bashrc`).
+> `export ARSENAL_BASE=~/pentestArsenal` (add it to your `~/.bashrc`).
 > `arsenal doctor` prints the base dir it resolved, so you can confirm.
+
+### What else it needs
+
+arsenal is only the orchestrator: the tools and the wordlists are yours to
+install. **The versions below are the ones its templates and parsers were
+validated with.** Newer ones exist for httpx (1.13.1), katana (1.9.0), tlsx (1.5.2)
+and ffuf, and they are untested: a command template meeting a different tool
+version than it was written for is the cause of most of the bugs in STATUS.md.
+
+```bash
+# ProjectDiscovery tools (tested with Go 1.27; naabu also needs libpcap-dev)
+for m in subfinder/v2@v2.17.0 dnsx@v1.3.1 naabu/v2@v2.7.0 httpx@v1.13.0 katana@v1.8.0 \
+         nuclei/v3@v3.11.1 tlsx@v1.4.0 alterx@v0.1.0 asnmap@v1.2.0 urlfinder@v0.0.3; do
+  go install -v "github.com/projectdiscovery/$m"
+done
+nuclei -ut                                                    # nuclei's templates
+# other Go tools
+go install -v github.com/ffuf/ffuf/v2@v2.3.0
+go install -v github.com/d3mondev/puredns/v2@v2.1.1           # resolves through massdns
+go install -v github.com/lc/gau/v2@v2.2.4
+go install -v github.com/owasp-amass/amass/v5@v5.1.3
+go install -v github.com/BishopFox/jsluice/cmd/jsluice@v0.0.0-20240110145140-0ddfab153e06
+# Rust and Python
+cargo install dalfox --version 3.3.0
+pipx install "arjun==2.2.7"
+pipx install "wafw00f==2.4.2"
+pipx install "waymore==8.9"
+# from Ubuntu's repositories (22.04)
+sudo apt install feroxbuster nmap sqlmap
+# built from source, or taken as a release binary:
+#   massdns     https://github.com/blechschmidt/massdns              (puredns's resolver)
+#   trufflehog  https://github.com/trufflesecurity/trufflehog        (3.99.9)
+```
+
+Go puts its binaries in `$(go env GOPATH)/bin`, usually `~/go/bin`. **The
+ProjectDiscovery `httpx` must come before the Python package of the same name on
+your PATH**, or no live host is ever found.
+
+Optional: xnLinkFinder (`pipx install xnlinkfinder==8.2`; it is disabled, see
+`config/tools.yaml`), graphw00f (a clone of https://github.com/dolevf/graphw00f
+with its `main.py` on PATH as `graphw00f`), and the `claude` CLI for
+`arsenal triage`.
+
+Wordlists are not part of the download. The profiles and tools use these three:
+
+```bash
+git clone --depth 1 https://github.com/danielmiessler/SecLists.git wordlists/SecLists
+git clone --depth 1 https://github.com/six2dez/OneListForAll.git wordlists/OneListForAll
+mkdir -p wordlists/dns
+wget -O wordlists/dns/resolvers-trusted.txt \
+     https://raw.githubusercontent.com/trickest/resolvers/main/resolvers-trusted.txt
+```
+
+A missing tool is reported and skipped; a missing wordlist is not (the fuzzers
+fail on it). `arsenal doctor` tells you which is which before you start.
 
 ## First run
 
 ```bash
 arsenal doctor                           # check tools, wordlists, resolvers
-arsenal init acme --domain acme.com --cidr 203.0.113.0/24 --tracker ~/WebApp_Pentest_Tracker_2026.xlsx
+arsenal init acme --domain acme.com --cidr 203.0.113.0/24     # --tracker <xlsx> is optional
 # >>> edit ~/engagements/acme/scope.yaml  (out-of-scope, github_org, ai.allowed) <<<
 arsenal run acme --profile standard      # full pipeline
 arsenal status acme                      # progress + asset counts
@@ -101,7 +161,7 @@ recurses). **stealth** runs passive + light active only and skips every scanner 
 fuzzer. The engagement `rate_limit` in `scope.yaml` is a hard ceiling no profile
 can exceed. Edit `config/profiles.yaml` to tune.
 
-Two things to know about what a profile does *not* change:
+Three things to know about what a profile does *not* change:
 
 - nuclei runs in automatic mode (`-as`), which is technology-driven: it detected 5
   technology tags on the first real target and so executed 61 of 7,621 loaded
@@ -174,9 +234,9 @@ cd ~/pentestArsenal
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-Parser tests use the output shapes of the tool versions installed on this machine.
-Three of them run the real `tools.yaml` commands for jsluice (both passes) and
-dalfox against a throwaway web server on 127.0.0.1, and a fourth runs xnLinkFinder's
+Parser tests use the output shapes of the tool versions pinned above. Three of
+them run the real `tools.yaml` commands for jsluice (both passes) and dalfox
+against a throwaway web server on 127.0.0.1, and a fourth runs xnLinkFinder's
 command; each is skipped when its tool is not installed. The tracker sync and the
 Burp feed are tested against a generated workbook and a recording proxy.
 
@@ -188,6 +248,8 @@ pentestArsenal/
 ├── config/         # tools.yaml, profiles.yaml  (edit these)
 ├── tests/          # python3 -m unittest discover -s tests -p 'test_*.py'
 ├── templates/      # your custom nuclei templates
-├── STATUS.md       # what works, what was fixed, what is planned
-└── wordlists/      # your existing wordlists (used as-is)
+├── README.md       # this: how to install and use it
+├── STATUS.md       # what works, what was fixed, what is not verified
+├── ROADMAP.md      # where it is going
+└── wordlists/      # not included; see "What else it needs"
 ```
