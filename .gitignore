@@ -1,6 +1,7 @@
 # Third-party tool repos and fetched binaries — never versioned
 ARTEX/
 commix/
+dnsReaper/
 graphw00f/
 jwt_tool/
 massdns/

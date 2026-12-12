@@ -1,26 +1,43 @@
 """The recon/enumeration pipeline. Each stage runs its tools, filters by scope,
 and merges results into the asset store with per-tool provenance."""
 from __future__ import annotations
+import collections
+import hashlib
+import html
+import http.client
+import json
 import os
 import re
 import signal
 import socket
 import subprocess
 import time
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
 
+from . import web
+from .candidates import (CONTROL, JUNK, TRANSPORT, crawl_seeds, plausible_endpoint_path)
+from .parsers import _NUCLEI_VULN
 from .scope import Scope
 
 STAGES = ["passive", "active", "crawl", "discover", "scan"]
 
-# Tools per stage. Overlapping tools are intentional: results are merged+deduped.
+# Tools per stage, in the order the stage runs them. Overlapping tools are
+# intentional: results are merged+deduped. `listing` is not a tool in tools.yaml but
+# a step arsenal performs itself (BUILT_IN, see _listings).
 STAGE_TOOLS = {
-    "passive":  ["asnmap", "subfinder", "amass", "gau", "waymore", "urlfinder", "trufflehog"],
+    "passive":  ["asnmap", "subfinder", "amass", "theHarvester", "dnsreaper",
+                 "gau", "waymore", "urlfinder", "trufflehog"],
     "active":   ["alterx", "puredns", "dnsx", "naabu", "nmap", "httpx"],
-    "crawl":    ["katana", "jsluice", "jsluice-strings", "xnLinkFinder"],
-    "discover": ["ffuf", "feroxbuster", "arjun", "wafw00f", "tlsx", "graphw00f", "wpscan"],
+    "crawl":    ["katana", "jsluice", "jsluice-strings", "jsluice-methods", "jsluice-secrets",
+                 "xnLinkFinder"],
+    "discover": ["ffuf", "feroxbuster", "arjun", "listing", "wafw00f", "tlsx", "graphw00f", "wpscan"],
     "scan":     ["nuclei", "dalfox"],
 }
+BUILT_IN = {"listing"}
+TOOL_STAGE = {tool: stage for stage, tools in STAGE_TOOLS.items() for tool in tools}
 
 
 # Console logger + per-run warning list. run_stage() points _LOG at the CLI logger.
@@ -37,30 +54,157 @@ def _tail(text: str, n: int = 3) -> str:
     return " | ".join(lines[-n:])[:300]
 
 
+def _plain(text) -> str:
+    """Text that goes into a log line. The lines carry Rich's colour tags, and a
+    bracket in the text itself — an IPv6 address, "[INF]" in a tool's stderr, the
+    list in "ports must look like [80, 443]" — would be taken for a tag and vanish
+    from the output. Before v1.5 the stage name did, from every FAILED line."""
+    return str(text).replace("[", "\\[")
+
+
 def _warn(tool: str, msg: str):
     WARNINGS.append(f"{tool}: {msg}")
-    _LOG(f"  [yellow]⚠ {tool}: {msg}[/yellow]")
+    _LOG(f"  [yellow]⚠ {tool}: {_plain(msg)}[/yellow]")
+
+
+class TargetDown(Exception):
+    """A host that was live no longer accepts connections. Raised before a tool
+    would send traffic, so the stage stops instead of firing at a closed port."""
+
+
+# How often, and how far apart, a host is asked whether it is still there.
+_ALIVE_TRIES = 3
+_ALIVE_WAIT = 2
+
+
+def _accepts_connections(url: str) -> bool:
+    """One TCP connection, no request. False for a closed port, an unreachable
+    host, or a URL without a host."""
+    p = urlparse(url)
+    if not p.hostname:
+        return False
+    port = p.port or (443 if p.scheme == "https" else 80)
+    try:
+        with socket.create_connection((p.hostname, port), timeout=4):
+            return True
+    except OSError:
+        return False
+
+
+def _target_down(eng, target=None) -> str | None:
+    """The host that stopped answering, or None.
+    Before a tool sends traffic the target is asked whether it is still there. A tool
+    that names a `target` is checked against that host only; otherwise the live hosts
+    count and one that answers is enough. Several tries, because a host under load can
+    refuse a single connection.
+    On 5 Dec a lab application restarted during content discovery, and the next fuzzer
+    fired at the closed port until somebody looked."""
+    if eng.runner.dry_run:
+        return None
+    urls = [target] if target else eng.store.values("live")
+    # scope first, also for a connection that sends nothing
+    urls = [u for u in urls if eng.scope.allows(u)][:10]
+    if not urls:
+        return None
+    for i in range(_ALIVE_TRIES):
+        if any(_accepts_connections(u) for u in urls):
+            return None
+        if i + 1 < _ALIVE_TRIES:
+            time.sleep(_ALIVE_WAIT)
+    return ", ".join(sorted({urlparse(u).netloc for u in urls}))
+
+
+# What a tool says on stderr when it failed — as against what several of them print
+# on a clean run that simply found nothing (dnsReaper: "We found 0 takeovers … Thats
+# all folks!", subfinder and amass: their progress lines). On 11 Dec a domain with
+# no takeover was reported as a tool problem.
+_FAILED_IN = re.compile(
+    r"\berr\b|error|traceback|exception|fatal|panic|fail|cannot|can't|could not|unable|"
+    r"not found|no such|invalid|not defined|not permitted|denied|refused|unavailable|"
+    r"timeout|timed out|reset by peer|unexpected eof|usage:", re.I)
+# …and a line that says of itself that it is no such thing. gau logs
+# level=warning msg="error reading config: Config file ~/.gau.toml not found, using
+# default config" on every run without that file — "error" and "not found" in it.
+_CHATTER = re.compile(
+    r"^\W*(?:inf|info|wrn|warn|warning|dbg|debug|verbose|ver|notice)\b|"
+    r"\blevel=(?:info|warn|warning|debug|trace)\b", re.I)
+
+
+def _stats_line(line: str) -> dict | None:
+    """One JSON progress line, as nuclei prints them with `-stats`."""
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) and "requests" in obj else None
+
+
+def _counted(stderr: str) -> dict | None:
+    """The last progress line a tool printed (tools.yaml: stats). With `-silent`,
+    that is all nuclei says about a target that never answered it: no finding,
+    exit 0 (seen on 11 Dec in a lab under load). Its last line counts requests,
+    errors and matches."""
+    for line in reversed((stderr or "").splitlines()):
+        obj = _stats_line(line)
+        if obj:
+            return obj
+    return None
+
+
+def _failed_requests(stats) -> str:
+    """"2 error(s) on 1 request(s)" when a tool's count says enough of its requests
+    did — one in ten: a few are the noise of any real target (23 of about 4,300 on
+    a lab server) — else ""."""
+    if not stats:
+        return ""
+    errors, requests = int(stats.get("errors") or 0), int(stats.get("requests") or 0)
+    if not errors or (requests and errors < requests / 10):
+        return ""
+    return f"{errors} error(s) on {requests} request(s)"
+
+
+def _failures(stderr: str) -> list[str]:
+    """The lines of a tool's stderr that tell of a failure."""
+    lines = []
+    for line in (stderr or "").splitlines()[-40:]:
+        text = line.strip()
+        if text and not _CHATTER.search(text) and not _stats_line(text) and _FAILED_IN.search(text):
+            lines.append(text)
+    return lines
 
 
 def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800, step=None):
     """Run one tool, print progress, and flag failures instead of hiding them.
-    `step` labels one command of a tool that needs several (amass: enum, subs)."""
+    `step` labels one command of a tool that needs several (amass: enum, subs).
+    A tool that sends traffic to the target is not started once the target has
+    stopped answering: TargetDown is raised and the stage ends (run_stage)."""
     spec = eng.tools[tool]
     if spec.get("disabled"):
         return None, f"{tool}: skipped ({spec['disabled']})"
     if not eng.runner.have(spec["bin"]):
         return None, f"skip {tool}: {spec['bin']} not found"
+    if spec.get("sends_traffic"):
+        down = _target_down(eng, extra.get("target"))
+        if down:
+            raise TargetDown(down)
+    # A profile may put a ceiling under a tool that can run for an hour on a large
+    # target (profiles.yaml: caps). A ceiling that hits is reported like any timeout.
+    timeout = min(timeout, int((getattr(eng, "profile", None) or {}).get("caps", {}).get(tool, timeout)))
     target = extra.get("target")
     label = f"{tool} [{step}]" if step else tool
-    _LOG(f"▶ {label}{(' → ' + target) if target else ''} …")
+    _LOG(_plain(f"▶ {label}{(' → ' + target) if target else ''} …"))
     res = eng.runner.run(tool, template, eng.subs(extra), timeout=timeout)
     if res.get("dry_run"):
-        _LOG(f"  [dim](dry-run) {res['cmd']}[/dim]")
+        _LOG(f"  [dim](dry-run) {_plain(res['cmd'])}[/dim]")
         return res, None
     secs = res.get("secs")
     outfile = extra.get("outfile")
     out_empty = bool(outfile) and (not Path(outfile).exists() or Path(outfile).stat().st_size == 0)
-    err_tail = _tail(res.get("stderr_tail") or "")
+    stderr = res.get("stderr_tail") or ""
+    err_tail = _tail(stderr)
+    failed = _failures(stderr)
+    res["stats"] = _counted(stderr) if spec.get("stats") else None
+    failed_requests = _failed_requests(res["stats"])
     if res.get("error") == "timeout":
         _warn(tool, f"timed out after {timeout}s (partial output kept)")
     elif res.get("rc", 0) != 0 and res["rc"] not in (spec.get("ok_exit_codes") or []):
@@ -71,13 +215,21 @@ def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800, step=Non
         _warn(tool, f"exit code {res['rc']} with no output after {secs}s")
     elif res.get("rc", 0) != 0:
         _LOG(f"  [green]✓[/green] {label} ({secs}s, exit code {res['rc']} = findings)")
-    elif out_empty and err_tail:
-        # exit 0 but nothing written and something on stderr: likely a silent failure
-        _warn(tool, f"no output after {secs}s; stderr → {err_tail}")
+    elif out_empty and failed:
+        # exit 0 but nothing written and an error on stderr: a silent failure
+        _warn(tool, f"no output after {secs}s; stderr → {_tail(chr(10).join(failed))}")
+    elif failed_requests:
+        # it counted its own requests: too many failed for "nothing found" to mean anything
+        _warn(tool, f"no finding, and {failed_requests}: the target did not answer it as it "
+                    f"should have. Look at the target, then re-run with --force")
     elif out_empty and spec.get("expect_output"):
         # a tool that always writes output (tools.yaml: expect_output) went quiet with
         # exit 0 and no stderr — otherwise indistinguishable from a clean run
-        _warn(tool, f"exit 0 but wrote no output after {secs}s")
+        _warn(tool, f"wrote nothing in {secs}s with exit 0: nothing to report, or it failed "
+                    f"without saying so — its command is in activity.log")
+    elif out_empty:
+        # Nothing written, nothing wrong on stderr: the tool ran and found nothing.
+        _LOG(f"  [green]✓[/green] {label} ({secs}s, nothing found)")
     else:
         _LOG(f"  [green]✓[/green] {label} ({secs}s)")
     return res, None
@@ -185,17 +337,34 @@ def _private_address(value: str) -> bool:
     return ip is not None and not ip.is_global
 
 
-def passive(eng, log):
-    root = (eng.scope_cfg.get("domain") or "").strip()
-    if _private_address(root):
-        log(f"passive: skipped ({root} is a private address: public sources hold nothing for it)")
-        return
-    for tool in ("asnmap", "subfinder"):
-        out = eng.out(f"{tool}.out")
-        res, msg = _run_tool(eng, tool, _cmd(eng, tool), {"outfile": str(out)})
-        if msg: log(msg); continue
-        k, dr = eng.ingest(tool, out)
-        log(f"{tool}: +{k} assets ({dr} out-of-scope dropped)")
+def _side_by_side(jobs: dict):
+    """Run jobs that do not depend on each other in one thread each, and wait for
+    all of them. The first exception ends the stage once the others are done."""
+    if len(jobs) == 1:
+        return next(iter(jobs.values()))()
+    with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="arsenal") as pool:
+        for f in [pool.submit(job) for job in jobs.values()]:
+            f.result()
+
+
+def _harvest(eng, log, tool: str, timeout: int = 1800, extra: dict | None = None,
+             noun: str = "assets", scope_filter: bool = True) -> bool:
+    """Run one tool that writes one output file, ingest what it wrote and say how
+    much that was. Returns False when the tool was skipped."""
+    extra = {"outfile": str(eng.out(f"{tool}.out")), **(extra or {})}
+    res, msg = _run_tool(eng, tool, _cmd(eng, tool), extra, timeout=timeout)
+    if msg:
+        log(msg)
+        return False
+    k, dr = eng.ingest(tool, Path(extra["outfile"]), scope_filter=scope_filter)
+    log(f"{tool}: +{k} {noun} ({dr} out-of-scope dropped)")
+    return True
+
+
+def _names(eng, log):
+    """The name sources, one after the other, and then the takeover check on what
+    they put in the store."""
+    _harvest(eng, log, "subfinder")
     out = eng.out("amass.out")
     msg = _amass(eng, out)
     if msg:
@@ -203,25 +372,52 @@ def passive(eng, log):
     else:
         k, dr = eng.ingest("amass", out)
         log(f"amass: +{k} assets ({dr} out-of-scope dropped)")
-    # historical URLs (overlapping on purpose)
-    for tool in ("gau", "waymore", "urlfinder"):
-        out = eng.out(f"{tool}.out")
-        res, msg = _run_tool(eng, tool, _cmd(eng, tool), {"outfile": str(out)})
-        if msg: log(msg); continue
-        k, dr = eng.ingest(tool, out)
-        log(f"{tool}: +{k} urls ({dr} dropped)")
-    # github org secrets (only if configured)
-    org = (eng.scope_cfg.get("github_org"))
-    if org:
-        out = eng.out("trufflehog.out")
-        res, msg = _run_tool(eng, "trufflehog", _cmd(eng, "trufflehog"),
-                             {"target": org, "outfile": str(out)}, timeout=3600)
-        if msg: log(msg)
+    subs = [s for s in eng.store.values("subdomain") if eng.scope.allows(s)]
+    if not subs:
+        log("dnsreaper: no names found by the sources before it")
+        return
+    infile = eng.out("_dnsreaper_in.txt")
+    infile.write_text("\n".join(subs) + "\n")
+    _harvest(eng, log, "dnsreaper", timeout=900, extra={"infile": str(infile)},
+             noun="subdomain takeover(s)")
+
+
+def _theharvester(eng, log):
+    """theHarvester takes a file-name prefix and writes <prefix>.json and .xml — by
+    cutting the prefix at its last dot, so the prefix ends in one (.report) and a
+    dot in a directory name further up cannot send the report somewhere else."""
+    prefix = eng.out("theHarvester.report")
+    _harvest(eng, log, "theHarvester", timeout=900, noun="names, hosts, addresses and e-mails",
+             extra={"outprefix": str(prefix), "outfile": str(prefix)[:-len(".report")] + ".json"})
+
+
+def passive(eng, log):
+    root = (eng.scope_cfg.get("domain") or "").strip()
+    if _private_address(root):
+        log(f"passive: skipped ({root} is a private address: public sources hold nothing for it)")
+        return
+    _harvest(eng, log, "asnmap")
+
+    def archive(tool):
+        return lambda: _harvest(eng, log, tool, noun="urls")
+
+    def github():
+        org = eng.scope_cfg.get("github_org")
+        if org:
+            _harvest(eng, log, "trufflehog", timeout=3600, extra={"target": org},
+                     noun="secrets", scope_filter=False)
         else:
-            k, _ = eng.ingest("trufflehog", out, scope_filter=False)
-            log(f"trufflehog: +{k} secrets")
-    else:
-        log("trufflehog: skipped (no github_org in scope.yaml)")
+            log("trufflehog: skipped (no github_org in scope.yaml)")
+
+    # The name sources, theHarvester, the three URL archives and the GitHub scan
+    # know nothing about each other, so they run at the same time. One after the
+    # other they took 200 s on testasp.vulnweb.com before theHarvester existed;
+    # theHarvester alone takes 170 s there, most of it waiting on sources that
+    # answer late or not at all.
+    _side_by_side({"names": lambda: _names(eng, log),
+                   "theHarvester": lambda: _theharvester(eng, log),
+                   "gau": archive("gau"), "waymore": archive("waymore"),
+                   "urlfinder": archive("urlfinder"), "trufflehog": github})
 
 
 # ---------------- active ----------------
@@ -246,8 +442,10 @@ def _subdomain_targets(eng) -> list[str]:
     return sorted(names | roots)
 
 
-def _resolve_names(eng, log, subs):
-    """Permute and resolve the names in scope: alterx → puredns, then dnsx."""
+def _resolve_names(eng, log, subs) -> int | None:
+    """Permute and resolve the names in scope: alterx → puredns, then dnsx. Returns
+    how many the resolvers kept, or None when neither ran."""
+    kept = None
     subs_file = eng.out("_subs_in.txt")
     subs_file.write_text("\n".join(subs))
     # permutations -> resolve
@@ -266,6 +464,7 @@ def _resolve_names(eng, log, subs):
         else:
             k, dr = eng.ingest("puredns", pd)
             log(f"puredns: +{k} resolved ({dr} out-of-scope dropped)")
+            kept = k
     else:
         log("puredns: skipped (stealth profile)")
     # dnsx records + IPs for everything known to resolve (plus the originals)
@@ -277,6 +476,12 @@ def _resolve_names(eng, log, subs):
     if msg: log(msg)
     else:
         k, dr = eng.ingest("dnsx", dx); log(f"dnsx: +{k} records/IPs ({dr} dropped)")
+        if kept and not k:
+            # puredns resolved names from this list a moment ago
+            _warn("dnsx", "wrote nothing, although puredns resolved "
+                          f"{kept} name(s) of the same list a moment before: its command is in activity.log")
+        kept = k if kept is None else kept + k
+    return kept
 
 
 def _scope_addresses(eng) -> list[str]:
@@ -328,10 +533,18 @@ def _naabu_command(eng, spec: str | None) -> str:
 
 def active(eng, log):
     subs = _subdomain_targets(eng)
+    resolved = None
     if subs:
-        _resolve_names(eng, log, subs)
+        resolved = _resolve_names(eng, log, subs)
     else:
         log("no names in scope: skipping permutation and DNS resolution")
+    if resolved == 0 and not eng.runner.dry_run:
+        # The resolvers kept nothing, so there is no address to scan. Going on ended in
+        # naabu's "no valid ipv4 or ipv6 targets were found" and in dnsx and httpx being
+        # reported for writing nothing — three tool problems for a misspelt domain
+        # (11 Dec, in a lab).
+        names = ", ".join(subs[:5]) + (", …" if len(subs) > 5 else "")
+        return f"no name in scope resolves ({names}): check the spelling, and that DNS works from here"
     try:
         spec = _ports_spec(eng)
         nb_cmd = _naabu_command(eng, spec)
@@ -366,6 +579,12 @@ def active(eng, log):
         for host in hosts:
             netloc = f"[{host}]" if ":" in host else host       # IPv6 literal
             probe.update(f"{netloc}:{p}" for p in _each_port(spec))
+    if not probe and not eng.runner.dry_run:
+        # none of the named ports answered, or stealth without a port list (it scans
+        # for none): there is nothing to ask, and httpx would only be reported for
+        # writing nothing. A dry run still shows the command.
+        log("httpx: nothing to probe: no open port is known on any host")
+        return "no live web hosts: no open port is known on any host in scope"
     probe_in = eng.out("_httpx_in.txt")
     probe_in.write_text("\n".join(sorted(probe)))
     hx = eng.out("httpx.out")
@@ -390,7 +609,9 @@ def _nmap_from_naabu(eng, log):
             continue
         out = eng.out(f"nmap_{host.replace(':','_')}.xml")
         tmpl = _cmd(eng, "nmap").replace("{target}", f"-p {','.join(plist)} {host}")
-        _run_tool(eng, "nmap", tmpl, {"outfile": str(out)}, timeout=1200)
+        res, msg = _run_tool(eng, "nmap", tmpl, {"outfile": str(out)}, timeout=1200)
+        if msg:
+            continue            # skipped or missing: the file on disk is from an earlier run
         scanned += 1
         if out.exists():
             found += eng.ingest("nmap", out, scope_filter=False)[0]
@@ -398,41 +619,256 @@ def _nmap_from_naabu(eng, log):
 
 
 # ---------------- crawl ----------------
+JS_PASSES = ("jsluice", "jsluice-strings", "jsluice-methods", "jsluice-secrets", "xnLinkFinder")
+_JS_NOUN = {"jsluice": "urls", "jsluice-strings": "endpoints",
+            "jsluice-methods": "endpoints with their method", "jsluice-secrets": "secrets",
+            "xnLinkFinder": "endpoints"}
+
+
+def _script_name(url: str) -> str:
+    """A file name for a script URL — its host and path, made safe for a file name —
+    so that a tester finds a host's `main.js` under that name in recon/js/."""
+    p = urlparse(url)
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{p.netloc}_{p.path.strip('/')}".replace("/", "__"))
+    if len(name) > 120:            # hashed bundle names: the start, then a digest of the URL
+        name = f"{name[:100]}-{hashlib.sha1(url.encode()).hexdigest()[:8]}{os.path.splitext(name)[1]}"
+    return name
+
+
+def _fetch_scripts(eng, log, urls: list[str]) -> dict[str, Path]:
+    """The script files in `recon/js/`, fetching those that are not there yet: one
+    GET per file at the profile's rate, in scope or not at all.
+    The jsluice passes read these local copies, so a file is downloaded once however
+    many passes run, a pass can be run again without touching the target, and the
+    scripts stay on disk for the tester. (Before, every pass fetched every file
+    itself, with no rate limit.) A file is fetched once per engagement: delete
+    `recon/js/` to fetch it afresh."""
+    folder = eng.dir / "recon" / "js"
+    folder.mkdir(parents=True, exist_ok=True)
+    files = {u: folder / _script_name(u) for u in urls}
+    todo = [u for u in urls if not files[u].exists()]
+    if todo and eng.runner.dry_run:
+        log(f"scripts: (dry-run) would fetch {len(todo)} script file(s); "
+            f"{len(files) - len(todo)} already on disk")
+        return files          # where they would be: the passes still get rendered
+    failed = misses = 0
+    if todo:
+        down = _target_down(eng, todo[0])
+        if down:
+            raise TargetDown(down)
+        log(f"scripts: fetching {len(todo)} script file(s) ({len(files) - len(todo)} already on disk)")
+        for u in todo:
+            time.sleep(1 / eng.rate)
+            try:
+                body, _ = web.get(eng, u)
+            except urllib.error.HTTPError as e:
+                failed += 1
+                log(f"  [yellow]scripts: {_plain(u)} answers {e.code}[/yellow]")
+                continue
+            except (OSError, http.client.HTTPException) as e:
+                failed += 1
+                misses += 1
+                if misses >= 3:               # nothing answers any more: stop asking
+                    raise TargetDown(urlparse(u).netloc)
+                log(f"  [yellow]scripts: {_plain(u)} could not be fetched ({_plain(e)})[/yellow]")
+                continue
+            misses = 0
+            if body:
+                files[u].write_bytes(body)
+    have = {u: f for u, f in files.items() if f.exists()}
+    log(f"scripts: {len(have)} on disk" + (f", {failed} not fetched" if failed else ""))
+    return have
+
+
 def crawl(eng, log):
     live = eng.store.values("live")
     if not live:
         log("crawl: no live hosts (run active first)")
         return "no live hosts to crawl (run the active stage first)"
-    from .candidates import crawl_seeds
     seeds = crawl_seeds(eng, live)
     live_file = eng.out("_live.txt")
     live_file.write_text("\n".join(live + seeds))
     if eng.active_ok():
         kt = eng.out("katana.out")
         tmpl = _cmd(eng, "katana").replace("-d 4", f"-d {eng.profile.get('katana_depth',4)}")
-        log(f"katana: crawling from {len(live)} live host(s) + {len(seeds)} known endpoint(s)")
         res, msg = _run_tool(eng, "katana", tmpl, {"infile": str(live_file), "outfile": str(kt)})
         if msg: log(msg)
         else:
-            k, dr = eng.ingest("katana", kt); log(f"katana: +{k} urls ({dr} dropped)")
+            k, dr = eng.ingest("katana", kt)
+            log(f"katana: +{k} urls from {len(live)} live host(s) + {len(seeds)} known endpoint(s) "
+                f"({dr} dropped)")
     else:
         log("katana: skipped (stealth)")
-    # JS analysis over collected JS files: one per distinct path (archives hold dozens
-    # of cache-buster variants of the same file). jsluice-strings is the pass that
-    # finds an SPA's bare API paths; `params` names xnLinkFinder's second output file
+    # JavaScript analysis over the script files collected, one per distinct path
+    # (archives hold dozens of cache-buster variants of the same file). The files
+    # are fetched once and every pass reads its local copy (_fetch_scripts);
+    # jsluice-strings is the pass that finds an SPA's bare API paths and
+    # jsluice-methods the one that pairs a path with the call that carries it.
+    passes = [t for t in JS_PASSES if _wanted(eng, t)]
+    if not passes:
+        return
     urls = eng.store.values("url") + eng.store.values("live")
-    js = sorted({u.split("?")[0] for u in urls if u.split("?")[0].endswith(".js")})
-    if js:
-        js_file = eng.out("_js.txt"); js_file.write_text("\n".join(js))
-        for tool in ("jsluice", "jsluice-strings", "xnLinkFinder"):
-            out = eng.out(f"{tool}.out")
-            res, msg = _run_tool(eng, tool, _cmd(eng, tool),
-                                 {"infile": str(js_file), "outfile": str(out),
-                                  "params": str(eng.out(f"{tool}.params.txt"))})
-            if msg: log(msg); continue
-            k, dr = eng.ingest(tool, out); log(f"{tool}: +{k} endpoints from JS")
-    else:
+    scripts = sorted({u.split("?")[0] for u in urls if u.split("?")[0].endswith(".js")})
+    if not scripts:
         log("js analysis: no .js urls found yet")
+        return
+    files = _fetch_scripts(eng, log, scripts)
+    if not files:
+        return
+    manifest = eng.out("js", "_manifest.tsv")          # url <TAB> local file
+    manifest.write_text("".join(f"{u}\t{p}\n" for u, p in sorted(files.items())))
+    for tool in passes:
+        if tool == "xnLinkFinder":     # it fetches every file itself: it gets the list
+            infile = eng.out("_js.txt")
+            infile.write_text("\n".join(sorted(files)))
+        else:
+            infile = manifest
+        out = eng.out(f"{tool}.out")
+        res, msg = _run_tool(eng, tool, _cmd(eng, tool),
+                             {"infile": str(infile), "outfile": str(out),
+                              "params": str(eng.out(f"{tool}.params.txt"))})
+        if msg: log(msg); continue
+        k, dr = eng.ingest(tool, out)
+        log(f"{tool}: +{k} {_JS_NOUN[tool]} from JS ({dr} out-of-scope dropped)")
+
+
+# ---------------- directory listings ----------------
+# What a directory listing looks like across the servers that make them: Apache's
+# "Index of /ftp", Python's "Directory listing for /ftp", Tomcat's "Directory
+# Listing For /", serve-index's "listing directory /ftp" (Juice Shop). A page
+# without such a title still counts when it has the shape every listing has: it
+# links to several directories by relative name, and it offers a way up.
+_LISTING_TITLE = re.compile(r"<title>\s*(?:index of\s*/|directory listing|listing directory)", re.I)
+_TITLE = re.compile(r"<title>\s*(.*?)\s*</title>", re.I | re.S)
+_ANCHOR = re.compile(r"<a\s([^>]*)>", re.I)
+_HREF = re.compile(r'\bhref\s*=\s*"([^"]*)"', re.I)
+_LISTING_MAX = 200            # requests per run, over every host together
+
+
+def _links(body: str) -> list[tuple[str, bool]]:
+    """(href, leads to a directory) for every anchor of a page. A listing marks a
+    directory with a trailing slash (Apache, Python's server) or with its icon
+    class (serve-index: href="ftp/quarantine", class="icon icon-directory")."""
+    out = []
+    for attrs in _ANCHOR.findall(body):
+        m = _HREF.search(attrs)
+        if m:
+            href = html.unescape(m.group(1))
+            out.append((href, href.endswith("/") or bool(re.search(r'class="[^"]*\bdirectory\b', attrs))))
+    return out
+
+
+def _is_listing(body: str) -> bool:
+    if _LISTING_TITLE.search(body):
+        return True
+    links = _links(body)
+    dirs = {h for h, is_dir in links if is_dir and not h.startswith(("/", "http:", "https:", "//"))}
+    up = any(_way_up(h) for h, _ in links)
+    return len(dirs) >= 3 and up
+
+
+def _way_up(href: str) -> bool:
+    """A link that only goes up or stays: ".", "..", "./.." (serve-index's breadcrumb)."""
+    return bool(href) and not href.rstrip("/").rsplit("/", 1)[-1].strip(".")
+
+
+def _listing_entries(body: str, base: str, limit: int = 15) -> list[str]:
+    """What a listing at `base` links to, by name; directories with a trailing
+    slash. Not entries: a link to the listing itself (serve-index's breadcrumb names
+    the directory it is in: <a href="ftp">ftp</a> on /ftp) and a way up or across
+    to a parent, whichever of ".", ".." or "./.." it is spelled as."""
+    names = []
+    for href, is_dir in _links(body):
+        href = href.split("#", 1)[0]
+        if (not href or href[0] in "?#/" or _way_up(href)
+                or href.startswith(("http:", "https:", "//", "mailto:"))):
+            continue
+        if urljoin(base, href).rstrip("/") == base.rstrip("/"):
+            continue
+        name = unquote(href.rstrip("/").rsplit("/", 1)[-1])
+        if name and name not in names:
+            names.append(name + ("/" if is_dir else ""))
+    return names[:limit]
+
+
+def _listing_candidates(eng, live) -> list[str]:
+    """Paths known for the live hosts that could be a directory: no file extension,
+    no query string, no junk. What a fuzzer found comes first — a listing sits on a
+    path that exists — then the shorter paths. On Juice Shop that is about 100
+    paths, /ftp among them."""
+    origins = {f"{urlparse(u).scheme}://{urlparse(u).netloc}" for u in live}
+    fuzzed = {r["value"].rstrip("/") for r in eng.store.rows("url")
+              if {"ffuf", "feroxbuster"} & set(r["tools"])}
+    found = set()
+    for u in eng.store.values("url"):
+        p = urlparse(u)
+        path = p.path
+        if f"{p.scheme}://{p.netloc}" not in origins or path in ("", "/") or os.path.splitext(path)[1]:
+            continue
+        if (JUNK.search(u) or CONTROL.search(u) or TRANSPORT.search(path)
+                or not plausible_endpoint_path(path)):
+            continue
+        found.add(f"{p.scheme}://{p.netloc}{path.rstrip('/')}")
+    return sorted(found, key=lambda u: (u not in fuzzed, len(urlparse(u).path), u))
+
+
+def _listings(eng, log):
+    """Ask every directory-like path known on the live hosts whether it lists
+    itself: one GET per path at the profile's rate, nothing read but the first
+    64 KB of the page, nothing saved but its title and entry names. A directory a
+    listing shows is asked as well.
+    A fuzzer cannot do this. It proves that a path answers, and on Juice Shop /ftp
+    answered like two dozen other paths while being the one that shows its files."""
+    live = eng.store.values("live")
+    queue = collections.deque(_listing_candidates(eng, live))
+    if not queue:
+        log("listings: no directory-like paths known yet")
+        return
+    if eng.runner.dry_run:
+        log(f"listings: (dry-run) would ask {min(len(queue), _LISTING_MAX)} path(s)")
+        return
+    down = _target_down(eng, live[0])
+    if down:
+        raise TargetDown(down)
+    found = checked = misses = 0
+    seen = set()
+    while queue and checked < _LISTING_MAX:
+        url = queue.popleft()
+        if url.rstrip("/") in seen:
+            continue
+        seen.add(url.rstrip("/"))
+        checked += 1
+        time.sleep(1 / eng.rate)
+        try:
+            body, final = web.get(eng, url, limit=65536)
+        except urllib.error.HTTPError:
+            misses = 0
+            continue                    # it answers, with an error: not a listing
+        except (OSError, http.client.HTTPException):
+            misses += 1
+            if misses >= 3:
+                raise TargetDown(urlparse(url).netloc)     # nothing answers any more
+            continue
+        misses = 0
+        text = body.decode("utf-8", errors="replace")
+        if not _is_listing(text):
+            continue
+        entries = _listing_entries(text, final)
+        title = _TITLE.search(text)
+        eng.store.add("listing", final, "listing",
+                      {"status": 200, "title": title.group(1) if title else None, "entries": entries})
+        found += 1
+        log(f"  [green]✓[/green] directory listing: {_plain(final)}"
+            + (f" ({', '.join(entries[:6])})" if entries else ""))
+        here = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+        for href, is_dir in _links(text):         # the directories it shows are asked too
+            child = urljoin(final, href)
+            if (is_dir and not href.startswith((".", "/", "http:", "//"))
+                    and child.rstrip("/") not in seen
+                    and f"{urlparse(child).scheme}://{urlparse(child).netloc}" == here
+                    and eng.scope.allows(child)):
+                queue.append(child)
+    log(f"listings: {found} directory listing(s) among {checked} path(s) asked")
 
 
 # ---------------- discover ----------------
@@ -447,6 +883,16 @@ def discover(eng, log):
     tech_by_host = {r["value"]: [t.lower() for t in (r["data"].get("tech") or [])]
                     for r in eng.store.rows("live")}
     parameterised = candidates(eng).get("params", [])
+    said = set()
+
+    def ran(msg) -> bool:
+        """False when the tool was skipped, saying why once per run: the reason is
+        the same for every host (not installed, disabled, or left out by --tool)."""
+        if msg and msg not in said:
+            said.add(msg)
+            log(msg)
+        return not msg
+
     for host in live[:30]:  # bound
         safe = host.replace("://", "_").replace("/", "_").replace(":", "_")
         # content discovery: ffuf + feroxbuster (overlap on purpose, so both always run)
@@ -457,33 +903,41 @@ def discover(eng, log):
                 tmpl = tmpl.replace("--depth 4", f"--depth {eng.profile.get('fuzz_depth', 4)}")
             res, msg = _run_tool(eng, tool, tmpl,
                                  {"target": host, "outfile": str(out)}, timeout=1200)
-            if msg: log(msg); continue
+            if not ran(msg): continue
             k, dr = eng.ingest(tool, out)
             log(f"{tool}: +{k} paths found on {host} ({dr} out-of-scope dropped)")
         # params: the front page, then the parameterised endpoints known for this host.
         # On both real targets the front page alone gave nothing — a 500 on one; on a
         # single-page app the index takes no parameters by construction — while arjun
         # finds the parameter on the SPA's API (/rest/products/search → q).
-        found = 0
+        found = asked = 0
         targets = [host] + [u for u in parameterised if u.startswith(f"{host}/")][:25]  # bound
         for i, target in enumerate(targets):
             out = eng.out(f"arjun_{safe}.json" if not i else f"arjun_{safe}_{i}.json")
-            _run_tool(eng, "arjun", _cmd(eng, "arjun"), {"target": target, "outfile": str(out)}, 900)
+            res, msg = _run_tool(eng, "arjun", _cmd(eng, "arjun"),
+                                 {"target": target, "outfile": str(out)}, 900)
+            if not ran(msg):
+                break       # skipped for one target is skipped for all; a file on disk is from an earlier run
+            asked += 1
             found += eng.ingest("arjun", out, scope_filter=False)[0]
-        log(f"arjun: {found} parameter(s) on {len(targets)} URL(s)")
-        # waf + tls
-        _run_tool(eng, "wafw00f", _cmd(eng, "wafw00f"),
-                  {"target": host, "outfile": str(eng.out(f"waf_{safe}.json"))}, 300)
-        eng.ingest("wafw00f", eng.out(f"waf_{safe}.json"), scope_filter=False)
+        if asked:
+            log(f"arjun: {found} parameter(s) on {asked} URL(s)")
+        # waf
+        res, msg = _run_tool(eng, "wafw00f", _cmd(eng, "wafw00f"),
+                             {"target": host, "outfile": str(eng.out(f"waf_{safe}.json"))}, 300)
+        if ran(msg):
+            eng.ingest("wafw00f", eng.out(f"waf_{safe}.json"), scope_filter=False)
         # tech-routed tools
         tech = tech_by_host.get(host, [])
         if any("wordpress" in t for t in tech):
-            _run_tool(eng, "wpscan", _cmd(eng, "wpscan"),
-                      {"target": host, "outfile": str(eng.out(f"wpscan_{safe}.json"))}, 900)
-            log(f"wpscan: ran on {host} (WordPress detected)")
+            res, msg = _run_tool(eng, "wpscan", _cmd(eng, "wpscan"),
+                                 {"target": host, "outfile": str(eng.out(f"wpscan_{safe}.json"))}, 900)
+            if ran(msg):
+                log(f"wpscan: ran on {host} (WordPress detected)")
         if any("graphql" in t for t in tech) or host.rstrip("/").endswith("graphql"):
-            _run_tool(eng, "graphw00f", _cmd(eng, "graphw00f"),
-                      {"target": host, "outfile": str(eng.out(f"gql_{safe}.json"))}, 300)
+            res, msg = _run_tool(eng, "graphw00f", _cmd(eng, "graphw00f"),
+                                 {"target": host, "outfile": str(eng.out(f"gql_{safe}.json"))}, 300)
+            ran(msg)
     # TLS audit over all live hosts in one tlsx pass
     live_file = eng.out("_live.txt")
     live_file.write_text("\n".join(live))
@@ -495,6 +949,8 @@ def discover(eng, log):
     else:
         k, _ = eng.ingest("tlsx", tx, scope_filter=False)
         log(f"tlsx: +{k} TLS records")
+    if _wanted(eng, "listing"):
+        _listings(eng, log)
     log(f"discover: processed {min(len(live),30)} host(s)")
 
 
@@ -508,12 +964,36 @@ def scan(eng, log):
         log("scan: skipped (stealth profile)"); return
     live_file = eng.out("_live.txt")
     live_file.write_text("\n".join(live))
+    try:
+        nargs = nuclei_args(eng)
+    except ValueError as e:
+        return str(e)        # the stage fails with the reason instead of running a half set
     nz = eng.out("nuclei.out")
     res, msg = _run_tool(eng, "nuclei", _cmd(eng, "nuclei"),
-                         {"infile": str(live_file), "outfile": str(nz)}, timeout=5400)
-    if msg: log(msg)
+                         {"infile": str(live_file), "outfile": str(nz), "nuclei_args": nargs},
+                         timeout=5400)
+    if msg:
+        log(msg)
     else:
-        k, dr = eng.ingest("nuclei", nz); log(f"nuclei: +{k} findings")
+        from . import parsers
+        fresh = list(parsers.parse("nuclei", nz))
+        old = _bring_old_rows_up_to_date(eng, fresh)
+        if old:
+            log(f"nuclei: {old} row(s) from an earlier version of arsenal brought up to date "
+                f"(until v1.5 every nuclei finding was stored as a vulnerability)")
+        k, _ = eng.ingest("nuclei", nz)
+        kinds = collections.Counter(kind for kind, _, _ in fresh)
+        # what nuclei counted: with `-silent`, its progress line is the only word on
+        # requests that failed — a target that is rate-limiting or dropping the scanner
+        errors = int((res.get("stats") or {}).get("errors") or 0)
+        note = f" — {errors} error(s) on {res['stats']['requests']} request(s)" if errors else ""
+        log(f"nuclei: +{k} finding(s) on {len(live)} host(s): "
+            + (", ".join(f"{n} {kind}" for kind, n in sorted(kinds.items())) or "nothing")
+            + note + f" [{nuclei_set_label(eng)}]")
+        if k and _failed_requests(res.get("stats")):
+            # with nothing found, _run_tool has already said why that means little
+            _warn("nuclei", f"{_failed_requests(res['stats'])}: the scan is incomplete. Look at the "
+                            f"target (rate limiting? a WAF?), then re-run with --force")
     # dalfox on every parameterised endpoint. The xss hint bucket alone holds only
     # URLs whose parameter *names* look XSS-prone: on testasp.vulnweb.com that was
     # empty while seven parameterised endpoints were known.
@@ -525,14 +1005,164 @@ def scan(eng, log):
         dz = eng.out("dalfox.out")
         res, msg = _run_tool(eng, "dalfox", _cmd(eng, "dalfox"),
                              {"infile": str(cf), "outfile": str(dz)}, timeout=1800)
-        if not msg:
+        if msg:
+            log(msg)
+        else:
             k, _ = eng.ingest("dalfox", dz); log(f"dalfox: +{k} XSS findings on {len(cand)} endpoint(s)")
     else:
         log("dalfox: no parameterised endpoints to test")
 
 
+def _nuclei_today(value: str, data: dict):
+    """(kind, value) the parser gives today to a finding an earlier version stored:
+    until v1.5 every nuclei finding was a `vuln`, named with the host as nuclei
+    prints it — without the port the application lives on."""
+    label, _, host = value.rpartition(" @ ")
+    p = urlparse(str(data.get("matched") or ""))
+    if p.scheme in ("http", "https") and p.netloc:
+        host = f"{p.scheme}://{p.netloc}"
+    severity = (data.get("severity") or "unknown").lower()
+    kind = "vuln" if severity in _NUCLEI_VULN else ("tech" if "tech" in (data.get("tags") or []) else "info")
+    return kind, f"{label} @ {host}"
+
+
+def _bring_old_rows_up_to_date(eng, fresh) -> int:
+    """An engagement scanned before v1.5 holds nuclei's `info` findings as `vuln`
+    rows. A re-run would add them again as `info` and `tech`, and the report would
+    list one finding under two headings. The old rows are moved to what the parser
+    gives today. Nothing is dropped that today's run does not say better: a row
+    stays when the profile's template set no longer looks for it."""
+    found = {(kind, value) for kind, value, _ in fresh}
+    ran = {(d.get("template"), value.rpartition(" @ ")[2]) for _, value, d in fresh}
+
+    def decide(value, data):
+        if "class" in data:                 # the parser of this version stored it
+            return None
+        today = _nuclei_today(value, data)
+        host = today[1].rpartition(" @ ")[2]
+        if today not in found and (data.get("template"), host) in ran:
+            # the template matched on that host again, with one row per matcher: the
+            # row that stood for all of them ("HTTP Missing Security Headers") says less
+            return "drop"
+        return today
+
+    return eng.store.rewrite("vuln", "nuclei", decide)
+
+
+# ---------------- nuclei's template set ----------------
+_NUCLEI_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
+_NUCLEI_ROOTS = (Path.home() / "nuclei-templates", Path.home() / ".local" / "nuclei-templates")
+
+
+def _nuclei_templates_root() -> Path | None:
+    roots = [Path(os.environ["NUCLEI_TEMPLATES_DIRECTORY"])] if os.environ.get(
+        "NUCLEI_TEMPLATES_DIRECTORY") else []
+    return next((r for r in roots + list(_NUCLEI_ROOTS) if r.is_dir()), None)
+
+
+def nuclei_selection(eng) -> tuple[list[str], list[str]]:
+    """The template folders the profile gives nuclei and the ones it takes out
+    (profiles.yaml: nuclei.templates / nuclei.exclude), validated: they become part
+    of a command line, and a folder that does not exist would leave nothing to run."""
+    cfg = eng.profile.get("nuclei") or {}
+    templates = [str(t).strip().strip("/") for t in (cfg.get("templates") or [])]
+    exclude = [str(t).strip().strip("/") for t in (cfg.get("exclude") or [])]
+    root = _nuclei_templates_root()
+    for name in templates + exclude:
+        # a folder (or file) under the templates directory, and nothing that walks out of it
+        if (not _NUCLEI_NAME.fullmatch(name)
+                or any(seg in ("", ".", "..") for seg in name.split("/"))):
+            raise ValueError(f"profiles.yaml `nuclei`: {name!r} is not a template folder or file "
+                             "(letters, digits, / . _ -)")
+        if root and not (root / name).exists():
+            raise ValueError(f"profiles.yaml `nuclei`: {name!r} is not under {root} "
+                             "(run `nuclei -ut` to fetch the templates)")
+    return templates, exclude
+
+
+def nuclei_args(eng) -> str:
+    """nuclei's template selection as command-line arguments. A profile without a
+    `nuclei:` section gets nuclei's automatic mode, which decides by what it detects
+    on the target: on a deliberately vulnerable application that ran 3 of 11,734
+    templates in 53 s and named the product and nothing else."""
+    templates, exclude = nuclei_selection(eng)
+    if not templates:
+        return "-as"
+    args = ["-t", ",".join(templates)]
+    if exclude:
+        args += ["-et", ",".join(exclude)]
+    return " ".join(args)
+
+
+def nuclei_set_label(eng) -> str:
+    """What the profile runs, for the log: "http/exposures + http/technologies"."""
+    templates, exclude = nuclei_selection(eng)
+    if not templates:
+        return "automatic mode"
+    return " + ".join(templates) + (f", minus {', '.join(exclude)}" if exclude else "")
+
+
+# ---------------- narrowing a run to some tools ----------------
+def only_tools(eng, tools: list[str], stage: str | None = None) -> list[str]:
+    """Narrow this run to `tools` and return the stages that own them. Every other
+    tool in tools.yaml is disabled for this run alone — an engagement object lives
+    for one command — and a step a stage does itself stops at _wanted.
+    `arsenal run <name> --stage discover --tool ffuf` is how a stage is finished
+    by hand after a tool or its target failed midway, without re-running the tools
+    that did finish."""
+    unknown = [t for t in tools if t not in TOOL_STAGE]
+    if unknown:
+        raise ValueError("unknown tool(s): " + ", ".join(unknown)
+                         + f" (tools and steps: {', '.join(TOOL_STAGE)})")
+    for tool in tools:
+        if stage and TOOL_STAGE[tool] != stage:
+            raise ValueError(f"{tool} belongs to the {TOOL_STAGE[tool]} stage, not to {stage}")
+    stages = []
+    for stage_of_tool in STAGES:                 # pipeline order, whatever order they were named in
+        if any(TOOL_STAGE[t] == stage_of_tool for t in tools):
+            stages.append(stage_of_tool)
+    eng.selected = set(tools)
+    # What an earlier --tool on this engagement switched off is switched back on
+    # first, so the selection can be narrowed again; a tool's own `disabled` reason
+    # in tools.yaml is never touched.
+    for name in getattr(eng, "_narrowed", []):
+        eng.tools[name].pop("disabled", None)
+    eng._narrowed = []
+    for name, spec in eng.tools.items():
+        if name not in eng.selected and "disabled" not in spec:
+            spec["disabled"] = f"not selected (--tool {' '.join(tools)})"
+            eng._narrowed.append(name)
+    return stages
+
+
+def _wanted(eng, step: str) -> bool:
+    """False when the run was narrowed with --tool and `step` was not named."""
+    return getattr(eng, "selected", None) is None or step in eng.selected
+
+
 RUNNERS = {"passive": passive, "active": active, "crawl": crawl,
            "discover": discover, "scan": scan}
+
+
+_NOT_SELECTED = "skipped (not selected (--tool "
+
+
+def _without_selection_noise(log):
+    """`--tool` says once, at the top, what is not run. Until v1.5 a run of one tool
+    then said so again for every other tool of its stage: seven lines around `gau`."""
+    def line(msg):
+        if _NOT_SELECTED not in msg:
+            log(msg)
+    return line
+
+
+def _is_the_whole_stage(eng, stage: str, selected) -> bool:
+    """Whether a run with a selection is the stage: the selection switched off no
+    tool of it (only_tools keeps that list). A tool tools.yaml disables was never
+    going to run, so it does not keep the stage open."""
+    if selected is None:
+        return True
+    return not set(getattr(eng, "_narrowed", [])) & set(STAGE_TOOLS[stage])
 
 
 def run_stage(eng, stage: str, log, force: bool = False) -> bool:
@@ -540,22 +1170,46 @@ def run_stage(eng, stage: str, log, force: bool = False) -> bool:
     intentionally skipped), False when it finished empty or with nothing to do."""
     global _LOG
     _LOG = log
-    if eng.store.stage_status(stage) == "done" and not force:
+    was_done = eng.store.stage_status(stage) == "done"
+    if was_done and not force:
         log(f"[{stage}] already done — use --force to re-run"); return True
     if eng.store.stage_status(stage) == "running":
         log(f"[{stage}] the last run did not finish (stopped or killed); running it again")
-    eng.store.mark_stage(stage, "running")
+    selected = getattr(eng, "selected", None)
+    # A stage run with --tool is not the stage. Marked `done`, the next full run would
+    # skip it, and with it every tool that did not run (found on 11 Dec, while this
+    # was being documented). It is left as it was, and says so.
+    whole = was_done or _is_the_whole_stage(eng, stage, selected)
+    if whole:
+        eng.store.mark_stage(stage, "running")
     eng.store.set_meta("profile", eng.profile_name)   # what the report should state
     log(f"=== stage: {stage} ({eng.profile_name}) ===")
+    stage_log = log
+    if selected is not None:
+        log(f"only {', '.join(sorted(selected))}: the other tools of this stage are not run")
+        stage_log = _without_selection_noise(log)
     try:
-        reason = RUNNERS[stage](eng, log)
+        reason = RUNNERS[stage](eng, stage_log)
         if reason:
             # Finished without an exception but with nothing to show for it. Marking it
             # `done` would make resume skip it forever, so it stays failed until --force.
             eng.store.mark_stage(stage, "failed")
-            log(f"[red][{stage}] FAILED:[/red] {reason}")
+            log(f"[red]\\[{stage}] FAILED:[/red] {_plain(reason)}")
             return False
-        eng.store.mark_stage(stage, "done")
+        if whole:
+            eng.store.mark_stage(stage, "done")
+        else:
+            log(f"\\[{stage}] not marked done: only {', '.join(sorted(selected))} of its tools ran. "
+                f"A full run runs the rest of the stage.")
+    except TargetDown as e:
+        # Nothing more is sent to a target that has stopped answering. The stage stays
+        # `failed`, so the next run does not skip it and --force runs it again once
+        # somebody has looked at the target.
+        eng.store.mark_stage(stage, "failed")
+        log(f"[red]\\[{stage}] STOPPED:[/red] {_plain(e)} no longer accepts connections. "
+            f"Nothing more was sent to it. Look at the target before re-running this "
+            f"stage with --force.")
+        return False
     except Exception as e:  # noqa: BLE001
         eng.store.mark_stage(stage, "failed")
         log(f"[{stage}] ERROR: {e}")

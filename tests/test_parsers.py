@@ -102,33 +102,105 @@ class TestProjectDiscovery(unittest.TestCase):
             ("cidr", "44.224.0.0/11", {"asn": "AS16509", "org": "amazon-02"})])
 
 
+def _nuclei_line(template, name, severity, tags, host, matched=None, matcher=None, **extra):
+    """A nuclei v3.11.1 `-jsonl` line with the fields its findings carry."""
+    line = {
+        "template": template, "template-id": template.rsplit("/", 1)[-1][:-5], "type": "http",
+        "host": host, "matched-at": matched or host, "ip": "44.238.29.244", "port": "80",
+        "scheme": "http", "matcher-status": True,
+        "info": {"name": name, "author": ["x"], "tags": tags, "severity": severity,
+                 "description": "..."},
+    }
+    if matcher:
+        line["matcher-name"] = matcher
+    line.update(extra)
+    return json.dumps(line)
+
+
 class TestNuclei(unittest.TestCase):
-    """nuclei v3.11.1 `-j`. Fields from a real finding line (IIS short-name template)."""
+    """nuclei v3.11.1 `-jsonl`. Lines from two real runs: the IIS short-name
+    template on testasp.vulnweb.com, and the quick template set on Juice Shop
+    (http://172.24.77.67:3000)."""
 
-    @staticmethod
-    def _line(matched):
-        return json.dumps({
-            "template": "http/technologies/iis/iis-shortname-detect.yaml",
-            "template-id": "iis-shortname-detect", "type": "http",
-            "host": "testasp.vulnweb.com", "matched-at": matched, "ip": "44.238.29.244", "port": "80",
-            "scheme": "http", "url": "http://testasp.vulnweb.com/*~1*/a.aspx", "matcher-status": True,
-            "info": {"name": "IIS - Short Name Detect", "author": ["x"], "tags": ["iis", "shortname"],
-                     "severity": "info", "description": "..."},
-        })
+    JUICE = "http://172.24.77.67:3000"
 
-    def test_real_finding_line(self):
-        kind, value, data = _parse(parsers.nuclei, self._line("http://testasp.vulnweb.com/*~1*/a.aspx"))[0]
-        self.assertEqual(kind, "vuln")
-        self.assertEqual(value, "IIS - Short Name Detect @ testasp.vulnweb.com")
+    def test_an_info_finding_that_is_not_a_technology(self):
+        kind, value, data = _parse(parsers.nuclei, _nuclei_line(
+            "http/technologies/iis/iis-shortname-detect.yaml", "IIS - Short Name Detect", "info",
+            ["iis", "shortname"], "testasp.vulnweb.com",
+            "http://testasp.vulnweb.com/*~1*/a.aspx"))[0]
+        self.assertEqual(kind, "info")
+        self.assertEqual(value, "IIS - Short Name Detect @ http://testasp.vulnweb.com")
         self.assertEqual((data["severity"], data["template"]), ("info", "iis-shortname-detect"))
         self.assertEqual(data["matched"], "http://testasp.vulnweb.com/*~1*/a.aspx")
 
+    def test_the_host_is_the_origin_of_the_url_that_matched(self):
+        # real line of the run that read its targets from a file: nuclei names the
+        # host without the port the application lives on
+        _, value, _ = _parse(parsers.nuclei, _nuclei_line(
+            "http/exposures/configs/prometheus-metrics.yaml", "Prometheus Metrics - Detect", "medium",
+            ["exposure"], "172.24.77.67", self.JUICE + "/metrics", port="3000"))[0]
+        self.assertEqual(value, "Prometheus Metrics - Detect @ " + self.JUICE)
+        # no URL to match (a template that is not HTTP): the host as nuclei gives it
+        (kind, value, _), = _parse(parsers.nuclei, _nuclei_line("network/a.yaml", "A", "low", [], "target.com"))
+        self.assertEqual((kind, value), ("vuln", "A @ target.com"))
+
     def test_random_probe_paths_do_not_create_new_rows(self):
         # this template matches on /<random>*~1*/a.aspx: the same finding on every run
-        text = "\n".join(self._line(f"http://testasp.vulnweb.com/{r}*~1*/a.aspx")
+        text = "\n".join(_nuclei_line("http/technologies/iis/iis-shortname-detect.yaml",
+                                      "IIS - Short Name Detect", "info", ["iis", "shortname"],
+                                      "testasp.vulnweb.com", f"http://testasp.vulnweb.com/{r}*~1*/a.aspx")
                          for r in ("qewxqvyj", "zz8x", "1ab"))
         self.assertEqual({v for _, v, _ in _parse(parsers.nuclei, text)},
-                         {"IIS - Short Name Detect @ testasp.vulnweb.com"})
+                         {"IIS - Short Name Detect @ http://testasp.vulnweb.com"})
+
+    def test_a_vulnerability_keeps_its_severity(self):
+        # real line: the one medium finding of the quick set on Juice Shop
+        kind, value, data = _parse(parsers.nuclei, _nuclei_line(
+            "http/exposures/configs/prometheus-metrics.yaml", "Prometheus Metrics - Detect", "medium",
+            ["exposure", "prometheus", "hackerone", "config", "vuln"], self.JUICE,
+            self.JUICE + "/metrics"))[0]
+        self.assertEqual((kind, value, data["severity"]),
+                         ("vuln", "Prometheus Metrics - Detect @ " + self.JUICE, "medium"))
+        self.assertEqual((data["class"], data["matched"]), ("exposures", self.JUICE + "/metrics"))
+
+    def test_each_missing_header_is_its_own_row(self):
+        # real lines: eight of them with the same finding name, one per header
+        headers = ["content-security-policy", "cross-origin-embedder-policy",
+                   "cross-origin-opener-policy", "cross-origin-resource-policy",
+                   "permissions-policy", "referrer-policy", "x-frame-options", "x-content-type-options"]
+        text = "\n".join(_nuclei_line(
+            "http/misconfiguration/http-missing-security-headers.yaml", "HTTP Missing Security Headers",
+            "info", ["misconfig", "headers", "generic", "vuln"], self.JUICE, self.JUICE + "/", matcher=h)
+            for h in headers)
+        rows = _parse(parsers.nuclei, text)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual({k for k, _, _ in rows}, {"info"})
+        self.assertEqual(sorted(m for _, _, d in rows for m in d["matcher"]), sorted(headers))
+        self.assertIn("HTTP Missing Security Headers (content-security-policy) @ " + self.JUICE,
+                      {v for _, v, _ in rows})
+
+    def test_a_technology_is_recon_and_names_the_product(self):
+        # real lines: the templates are generic, the product is in the matcher name
+        rows = _parse(parsers.nuclei, "\n".join([
+            _nuclei_line("http/technologies/tech-detect.yaml", "Wappalyzer Technology Detection", "info",
+                         ["tech", "discovery"], self.JUICE, self.JUICE + "/", matcher="google-font-api"),
+            _nuclei_line("http/technologies/owasp-juice-shop-detect.yaml", "OWASP Juice Shop", "info",
+                         ["tech", "owasp", "discovery"], self.JUICE, self.JUICE + "/")]))
+        self.assertEqual([(k, v) for k, v, _ in rows], [
+            ("tech", "google-font-api @ " + self.JUICE), ("tech", "OWASP Juice Shop @ " + self.JUICE)])
+
+    def test_the_same_finding_matched_again_keeps_every_detail(self):
+        template = "http/vulnerabilities/generic/x.yaml"
+        text = "\n".join(_nuclei_line(template, "X", "low", ["x"], "target.com", "http://target.com/a",
+                                      **{"extracted-results": ["one" if i == 0 else "two"]})
+                         for i in range(2))
+        (kind, value, data), = _parse(parsers.nuclei, text)
+        self.assertEqual((kind, value, data["extracted"]), ("vuln", "X @ http://target.com", ["one", "two"]))
+
+    def test_a_broken_line_is_skipped(self):
+        text = _nuclei_line("http/exposures/a.yaml", "A", "info", ["exposure"], "target.com") + "\n{broken"
+        self.assertEqual(len(_parse(parsers.nuclei, text)), 1)
 
 
 class TestHttpx(unittest.TestCase):
@@ -178,24 +250,41 @@ class TestNmap(unittest.TestCase):
         self.assertEqual(_parse(parsers.nmap, "<?xml version=\"1.0\"?><nmaprun><host"), [])
 
 
+def _js_output(url, *lines):
+    """A jsluice pass's output file as the command in tools.yaml writes it: a line
+    `@@ <url>` naming the script, then that script's lines."""
+    return f"@@ {url}\n" + "\n".join(lines) + "\n"
+
+
+def _as_printed(value: str) -> str:
+    """A string literal the way jsluice prints one on a local file: JSON, with `&`
+    escaped as its Go JSON encoder writes it."""
+    return json.dumps(value).replace("&", "\\u0026")
+
+
 class TestJsluiceStrings(unittest.TestCase):
-    """jsluice query -f: the strings of a JS file, each with the file it came from.
-    The values are as the tool prints them, taken from the Juice Shop bundles."""
+    """jsluice query for string and template literals, on a local file: one
+    JSON-encoded value per line under the `@@ <url>` line. The values are as the
+    tool prints them, taken from the Juice Shop bundles."""
 
     FILE = "http://172.24.77.67:3000/main.js"
     ORIGIN = "http://172.24.77.67:3000"
 
     def _rows(self, *values):
-        text = "\n".join(json.dumps({"filename": self.FILE, "matches": v}) for v in values)
-        return _parse(parsers.jsluice_strings, text)
+        return _parse(parsers.jsluice_strings, _js_output(self.FILE, *map(_as_printed, values)))
 
     def test_api_paths_become_urls_of_their_file(self):
-        rows = self._rows('"/api/Users"', "`/rest/admin`", "`/api/Users`",
+        rows = self._rows("/api/Users", "`/rest/admin`", "`/api/Users`",
                           "`/rest/image-captcha/`", "`/api/Challenges/?key=nftMintChallenge`")
         self.assertEqual([v for _, v, _ in rows], [
             self.ORIGIN + p for p in ("/api/Users", "/rest/admin", "/rest/image-captcha/",
                                       "/api/Challenges/?key=nftMintChallenge")])     # the repeat: one URL
         self.assertEqual((rows[0][0], rows[0][2]), ("url", {"from": "js", "file": self.FILE}))
+
+    def test_an_escaped_ampersand_is_decoded(self):
+        # real line: "/api/Users?x=1\u0026y=2"
+        self.assertEqual([v for _, v, _ in self._rows("/api/Users?x=1&y=2")],
+                         [self.ORIGIN + "/api/Users?x=1&y=2"])
 
     def test_expressions_in_a_template_string(self):
         for value, endpoint in [("`${this.hostServer}/rest/2fa/setup`", "/rest/2fa/setup"),
@@ -208,10 +297,10 @@ class TestJsluiceStrings(unittest.TestCase):
                              [self.ORIGIN + endpoint] if endpoint else [], value)
 
     def test_front_end_routes_and_junk_are_not_endpoints(self):
-        for value in ('"/login"', "`/about`", "`/profile`",                   # single-segment routes
-                      '"/10"', '"/20 "', '"/."', '"/"', '"/>"', '"/(${x})"',  # junk from the same bundle
-                      '"/api/../x"', '"//ipinfo.io"', '"/api Users"',        # dot segments / another host
-                      '"api/Users"', '"/assets/public/favicon_js.ico"'):     # relative / a static file
+        for value in ("/login", "`/about`", "`/profile`",                 # single-segment routes
+                      "/10", "/20 ", "/.", "/", "/>", "/(${x})",          # junk from the same bundle
+                      "/api/../x", "//ipinfo.io", "/api Users",           # dot segments / another host
+                      "api/Users", "/assets/public/favicon_js.ico"):      # relative / a static file
             self.assertEqual(self._rows(value), [], value)
 
     def test_a_nested_front_end_route_is_kept(self):
@@ -219,9 +308,110 @@ class TestJsluiceStrings(unittest.TestCase):
         # them apart, and a real path of the app costs one request
         self.assertEqual([v for _, v, _ in self._rows("`/address/edit/`")], [self.ORIGIN + "/address/edit/"])
 
-    def test_a_local_file_name_has_no_host_to_check(self):
-        text = json.dumps({"filename": "main.js", "matches": '"/api/Users"'})
-        self.assertEqual(_parse(parsers.jsluice_strings, text), [])
+    def test_the_lines_of_a_script_with_no_web_origin_are_skipped(self):
+        self.assertEqual(_parse(parsers.jsluice_strings, _js_output("main.js", '"/api/Users"')), [])
+
+    def test_a_line_cut_short_by_a_multiline_literal_is_skipped(self):
+        text = _js_output(self.FILE, '"/api/Users"', '"`/api/', '  /multi/line`"')
+        self.assertEqual([v for _, v, _ in _parse(parsers.jsluice_strings, text)],
+                         [self.ORIGIN + "/api/Users"])
+
+
+class TestJsluiceMethods(unittest.TestCase):
+    """jsluice query for the call that carries a path, on a local file: one JSON
+    object per call with the callee (`fn`) and its whole first argument (`arg`),
+    under the `@@ <url>` line. The first group is written the way the Juice Shop
+    bundle calls its API; the rest are real lines from a file written to show
+    every call shape."""
+
+    FILE = "http://172.24.77.67:3000/main.js"
+    BASE = "http://172.24.77.67:3000"
+
+    def _rows(self, *calls):
+        return _parse(parsers.jsluice_methods, _js_output(self.FILE, *map(json.dumps, calls)))
+
+    def test_a_path_built_by_concatenation_gets_the_verb_of_its_call(self):
+        rows = self._rows({"arg": "this.hostServer + `/rest/user/login`", "fn": "this.http.post"},
+                          {"arg": "this.hostServer + `/rest/user/reset-password`", "fn": "this.http.post"},
+                          {"arg": "this.hostServer + `/api/Challenges/?key=nftMintChallenge`",
+                           "fn": "this.http.get"},
+                          {"arg": "this.hostServer + `/rest/continue-code/apply/`+e", "fn": "this.http.put"})
+        self.assertEqual([(d["methods"], v) for _, v, d in rows], [
+            (["POST"], self.BASE + "/rest/user/login"),
+            (["POST"], self.BASE + "/rest/user/reset-password"),
+            (["GET"], self.BASE + "/api/Challenges/?key=nftMintChallenge"),
+            (["PUT"], self.BASE + "/rest/continue-code/apply/")])
+        self.assertEqual(rows[0][0], "endpoint")
+        self.assertEqual(rows[0][2]["file"], self.FILE)
+
+    def test_one_row_per_url_with_every_method_it_is_called_with(self):
+        rows = self._rows({"arg": "this.hostServer+`/rest/deluxe-membership`", "fn": "this.http.get"},
+                          {"arg": "this.hostServer+`/rest/deluxe-membership`", "fn": "this.http.post"})
+        self.assertEqual([(d["methods"], v) for _, v, d in rows],
+                         [(["GET", "POST"], self.BASE + "/rest/deluxe-membership")])
+
+    def test_a_template_string_and_a_plain_string_as_the_argument(self):
+        rows = self._rows({"arg": "`${this.hostServer}/rest/products/search?q=${t}`", "fn": "this.http.get"},
+                          {"arg": "this.hostServer + \"/api/Users/\" + id", "fn": "this.http.get"},
+                          {"arg": "/api/v2/x", "fn": "$.get"})
+        self.assertEqual([(d["methods"], v) for _, v, d in rows], [
+            (["GET"], self.BASE + "/rest/products/search?q="),
+            (["GET"], self.BASE + "/api/Users/"),
+            (["GET"], self.BASE + "/api/v2/x")])
+
+    def test_fetch_takes_its_method_from_its_options(self):
+        rows = self._rows({"arg": "/api/v2/items?limit=10", "fn": "fetch"},
+                          {"arg": "/api/v2/items/1", "fn": "fetch", "key": "method", "verb": "DELETE"},
+                          {"arg": "/api/v2/things", "fn": "window.fetch", "key": "method", "verb": "PUT"})
+        self.assertEqual([(d["methods"], v) for _, v, d in rows], [
+            (["GET"], self.BASE + "/api/v2/items?limit=10"),
+            (["DELETE"], self.BASE + "/api/v2/items/1"),
+            (["PUT"], self.BASE + "/api/v2/things")])
+
+    def test_only_http_verbs_count(self):
+        # real lines: Angular's generic request() takes the verb as its first
+        # argument, and .get is also a store
+        self.assertEqual(self._rows({"arg": "PUT", "fn": "this.http.request"},
+                                    {"arg": "TOKEN", "fn": "store.get"}), [])
+
+    def test_another_host_or_a_single_segment_is_not_an_endpoint_of_this_script(self):
+        self.assertEqual(self._rows(
+            {"arg": "`https://www.googleapis.com/oauth2/v1/userinfo?alt=json&access_token=`+e",
+             "fn": "this.http.get"},
+            {"arg": "this.host+`/`", "fn": "this.http.get"},
+            {"arg": "`${this.hostServer}/rest/basket/${t}/checkout`", "fn": "this.http.post"}), [])
+
+    def test_the_lines_of_a_script_with_no_web_origin_are_skipped(self):
+        self.assertEqual(_parse(parsers.jsluice_methods,
+                                _js_output("main.js", json.dumps({"fn": "this.http.get", "arg": "/api/Users"}))), [])
+
+
+class TestJsluiceSecrets(unittest.TestCase):
+    """jsluice secrets on a local file: one JSON object per secret — kind, data
+    (the secret itself), filename, severity, context — under the `@@ <url>` line.
+    The line is the tool's own output on a file holding a fake AWS access key."""
+
+    LINE = {"kind": "AWSAccessKey", "data": {"key": "AKIAIOSFODNN7EXAMPLE"},
+            "filename": "/tmp/jsexp/secrets.js", "severity": "low", "context": None}
+
+    def test_the_kind_and_the_script_are_kept_and_the_secret_is_not(self):
+        (kind, value, data), = _parse(parsers.jsluice_secrets,
+                                      _js_output("http://target.com/app/main.js", json.dumps(self.LINE)))
+        self.assertEqual(kind, "secret")
+        self.assertEqual(value, "AWSAccessKey in http://target.com/app/main.js")
+        self.assertEqual((data["detector"], data["file"], data["severity"]),
+                         ("AWSAccessKey", "http://target.com/app/main.js", "low"))
+        self.assertNotIn("AKIA", value + str(data))
+
+    def test_one_row_per_kind_per_script(self):
+        github = dict(self.LINE, kind="githubKey", data={"key": "ghp_x"})
+        rows = _parse(parsers.jsluice_secrets, _js_output(
+            "http://target.com/a.js", json.dumps(self.LINE), json.dumps(github), json.dumps(self.LINE)))
+        self.assertEqual(sorted(v for _, v, _ in rows),
+                         ["AWSAccessKey in http://target.com/a.js", "githubKey in http://target.com/a.js"])
+
+    def test_nothing_found(self):
+        self.assertEqual(_parse(parsers.jsluice_secrets, _js_output("http://target.com/main.js")), [])
 
 
 class TestContentDiscovery(unittest.TestCase):
@@ -332,6 +522,68 @@ class TestDalfox(unittest.TestCase):
         self.assertEqual(_parse(parsers.dalfox, self._lines(findings=0)), [])
 
 
+class TestDnsreaper(unittest.TestCase):
+    """dnsReaper 2.0.3 `--out-format json`: the real finding for an address under
+    github.io that was never claimed (a few record values shortened)."""
+
+    FINDING = {
+        "domain": "arsenal-v15-nonexistent-9517.github.io", "signature": "github_pages",
+        "info": " The defined domain has CNAME or A/AAAA records configured for Github Pages but a web "
+                "request shows the domain is unclaimed. An attacker can register this domain on Github "
+                "Pages and serve their own web content.",
+        "confidence": "CONFIRMED", "a_records": ["185.199.108.153", "185.199.109.153"],
+        "aaaa_records": ["2606:50c0:8001::153"], "cname_records": [], "ns_records": [],
+        "more_info_url": ""}
+
+    def test_a_takeover(self):
+        (kind, value, data), = _parse(parsers.dnsreaper, "[\n" + json.dumps(self.FINDING) + "\n]")
+        self.assertEqual((kind, value), ("takeover", "arsenal-v15-nonexistent-9517.github.io"))
+        self.assertEqual((data["service"], data["confidence"]), ("github_pages", "confirmed"))
+        self.assertEqual(data["a"], ["185.199.108.153", "185.199.109.153"])
+
+    def test_nothing_found_leaves_an_empty_file(self):
+        # real case: both names of testasp.vulnweb.com, a 0-byte file
+        self.assertEqual(_parse(parsers.dnsreaper, ""), [])
+
+    def test_a_run_killed_midway_keeps_what_was_written(self):
+        # the tool's own layout: "[", a finding per line, and a line holding only
+        # "," before each further finding; this run died in the second one
+        text = "[\n" + json.dumps(self.FINDING) + "\n,\n{\"domain\": \"half.wri"
+        (kind, value, data), = _parse(parsers.dnsreaper, text)
+        self.assertEqual(value, "arsenal-v15-nonexistent-9517.github.io")
+
+
+class TestTheHarvester(unittest.TestCase):
+    """theHarvester 4.11.1 `-f <prefix>`: <prefix>.json."""
+
+    def test_a_run_that_found_one_address(self):
+        # the whole file from a real run on testasp.vulnweb.com (ujson escapes "/")
+        text = (r'{"cmd":"-d testasp.vulnweb.com -b all -f \/tmp\/hv\/out",'
+                r'"hosts":[],"ips":["44.238.29.244"],"shodan":[]}')
+        self.assertEqual(_parse(parsers.theharvester, text), [("ip", "44.238.29.244", {})])
+
+    def test_every_list_the_report_can_hold(self):
+        # the keys are the ones its __main__.py writes, each a list of strings; this
+        # run had something in all of them
+        text = json.dumps({
+            "cmd": "-d target.com -b all -f /tmp/out", "emails": ["Someone@target.com"],
+            "ips": ["44.238.29.244"],
+            "hosts": ["target.com", "www.target.com:44.238.29.244"], "vhosts": ["mail.target.com:44.238.29.244"],
+            "interesting_urls": ["https://target.com/admin"], "trello_urls": ["https://target.com/b"],
+            "asns": ["AS16509"], "people": ["A Person"], "linkedin_people": ["A Person"],
+            "shodan": []})
+        self.assertEqual(_parse(parsers.theharvester, text), [
+            ("subdomain", "target.com", {}), ("subdomain", "www.target.com", {}),
+            ("subdomain", "mail.target.com", {}),
+            ("ip", "44.238.29.244", {}),
+            ("url", "https://target.com/admin", {}), ("url", "https://target.com/b", {}),
+            ("email", "someone@target.com", {})])
+
+    def test_no_file_or_a_broken_one(self):
+        self.assertEqual(_parse(parsers.theharvester, ""), [])
+        self.assertEqual(_parse(parsers.theharvester, '{"cmd": '), [])
+
+
 @contextlib.contextmanager
 def _local_server(handler):
     """A throwaway web server on 127.0.0.1 only, for running real tool commands."""
@@ -364,27 +616,66 @@ def _run_template(name: str, subs: dict, workdir: Path):
     return spec, Runner(workdir).run(name, spec["commands"][0], subs)
 
 
+# one script with a call in each shape the JavaScript passes look for
+SCRIPT = (b'fetch("/api/v2/items?limit=10");\n'
+          b'this.http.post(this.hostServer + "/api/v2/orders", {a: 1});\n'
+          b'const apiKey = "AKIAIOSFODNN7EXAMPLE"; var x = "https://cdn.other.com/app.min.js";\n')
+
+
 class TestToolTemplates(unittest.TestCase):
     """The commands in tools.yaml, run for real through the arsenal Runner against
-    throwaway local web servers. Both were wrong for the installed tool versions and
-    reported success with zero results on every run."""
+    throwaway local web servers. Both were once wrong for the installed tool
+    versions and reported success with zero results on every run."""
+
+    @staticmethod
+    def _js_pass(tool: str, origin: str, d: Path):
+        """Run one of the jsluice commands the way the crawl stage does: over a
+        local copy of the script, with the manifest _fetch_scripts writes."""
+        (d / "main.js").write_bytes(SCRIPT)
+        (d / "manifest.tsv").write_text(f"{origin}/app/main.js\t{d / 'main.js'}\n")
+        spec, res = _run_template(tool, {"infile": str(d / "manifest.tsv"),
+                                         "outfile": str(d / "out.txt")}, d)
+        return res, parsers.parse(tool, d / "out.txt")
 
     @unittest.skipUnless(shutil.which("jsluice"), "jsluice not installed")
     def test_jsluice_resolves_relative_paths_against_their_file(self):
-        class Handler(_Quiet):
-            def do_GET(self):
-                self._send(b'fetch("/api/v2/items?limit=10"); var x = "https://cdn.other.com/app.min.js";',
-                           "application/javascript")
+        with tempfile.TemporaryDirectory() as d:
+            res, rows = self._js_pass("jsluice", "http://target.com", Path(d))
+        self.assertEqual(res["rc"], 0, res)
+        # "/api/v2/orders" is a root-relative path passed as a plain string: a URL to
+        # jsluice. A bare "/api/v2/items" has no host: without -R the scope guard
+        # would drop it.
+        self.assertEqual(sorted(v for _, v, _ in rows), [
+            "http://target.com/api/v2/items?limit=10", "http://target.com/api/v2/orders",
+            "https://cdn.other.com/app.min.js"])
 
-        with _local_server(Handler) as base, tempfile.TemporaryDirectory() as d:
-            d = Path(d)
-            (d / "js.txt").write_text(f"{base}/app/a.js\n")
-            spec, res = _run_template("jsluice", {"infile": str(d / "js.txt"), "outfile": str(d / "out.json")}, d)
-            self.assertEqual(res["rc"], 0, res)
-            rows = parsers.parse("jsluice", d / "out.json")
-        # a bare "/api/v2/items" has no host: the scope guard would have dropped it
+    @unittest.skipUnless(shutil.which("jsluice"), "jsluice not installed")
+    def test_jsluice_strings_find_the_bare_api_paths(self):
+        # neither of these is reported by `jsluice urls` beyond the fetch: no host,
+        # no extension, no parameter
+        with tempfile.TemporaryDirectory() as d:
+            res, rows = self._js_pass("jsluice-strings", "http://target.com", Path(d))
+        self.assertEqual(res["rc"], 0, res)
         self.assertEqual(sorted(v for _, v, _ in rows),
-                         [f"{base}/api/v2/items?limit=10", "https://cdn.other.com/app.min.js"])
+                         ["http://target.com/api/v2/items?limit=10", "http://target.com/api/v2/orders"])
+
+    @unittest.skipUnless(shutil.which("jsluice"), "jsluice not installed")
+    def test_jsluice_methods_pair_a_path_with_its_verb(self):
+        with tempfile.TemporaryDirectory() as d:
+            res, rows = self._js_pass("jsluice-methods", "http://target.com", Path(d))
+        self.assertEqual(res["rc"], 0, res)
+        self.assertEqual([(d["methods"], v) for _, v, d in rows], [
+            (["GET"], "http://target.com/api/v2/items?limit=10"),
+            (["POST"], "http://target.com/api/v2/orders")])
+
+    @unittest.skipUnless(shutil.which("jsluice"), "jsluice not installed")
+    def test_jsluice_secrets_name_the_kind_and_the_script_not_the_value(self):
+        with tempfile.TemporaryDirectory() as d:
+            res, rows = self._js_pass("jsluice-secrets", "http://target.com", Path(d))
+        self.assertEqual(res["rc"], 0, res)
+        self.assertEqual([(k, v) for k, v, _ in rows],
+                         [("secret", "AWSAccessKey in http://target.com/app/main.js")])
+        self.assertNotIn("AKIA", str(rows))
 
     @unittest.skipUnless(shutil.which("dalfox"), "dalfox not installed")
     def test_dalfox_reports_a_reflected_xss_and_its_exit_code_is_accepted(self):
@@ -402,24 +693,6 @@ class TestToolTemplates(unittest.TestCase):
             self.assertIn(res["rc"], spec["ok_exit_codes"], res)      # 1 = found something
             rows = parsers.parse("dalfox", d / "out.jsonl")
         self.assertEqual([(x["type"], x["param"]) for _, _, x in rows][:1], [("V", "q")])
-
-    @unittest.skipUnless(shutil.which("jsluice"), "jsluice not installed")
-    def test_jsluice_strings_find_the_bare_api_paths(self):
-        # neither of the first two is reported by `jsluice urls`: no host, no
-        # extension, no parameter
-        class Handler(_Quiet):
-            def do_GET(self):
-                self._send(b'host=this.hostServer+`/api/Users`; this.http.get("/rest/admin"); go("/login")',
-                           "application/javascript")
-
-        with _local_server(Handler) as base, tempfile.TemporaryDirectory() as d:
-            d = Path(d)
-            (d / "js.txt").write_text(f"{base}/app/main.js\n")
-            spec, res = _run_template("jsluice-strings",
-                                      {"infile": str(d / "js.txt"), "outfile": str(d / "out.json")}, d)
-            self.assertEqual(res["rc"], 0, res)
-            rows = parsers.parse("jsluice-strings", d / "out.json")
-        self.assertEqual(sorted(v for _, v, _ in rows), [f"{base}/api/Users", f"{base}/rest/admin"])
 
     @unittest.skipUnless(shutil.which("xnLinkFinder"), "xnLinkFinder not installed")
     def test_xnlinkfinder_reads_its_list_without_a_terminal_and_names_both_outputs(self):

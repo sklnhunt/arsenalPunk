@@ -3,31 +3,51 @@
 # Placeholders substituted at run time:
 #   {domain} {target} {infile} {outfile} {outdir} {rate} {threads}
 #   {wordlist} {resolvers} {ports} {scope_regex}
+#   {nuclei_args}  the profile's template selection (profiles.yaml: nuclei)
+#   {outprefix}    a file-name prefix, for a tool that writes <prefix>.json and .xml
 # `sends_traffic: true` marks a tool that touches the target directly; these are
-# gated by the active-traffic profile flag so `stealth` can skip them.
+# gated by the active-traffic profile flag so `stealth` can skip them, and they are
+# not started once the target has stopped answering (pipeline: TargetDown).
 # `aggregates` groups tools whose results are merged+deduped into one dataset.
-# `expect_output: true` marks a tool that always writes output; exit 0 + an empty
-# file is then reported as a warning instead of looking like a clean run.
-# `disabled: "<reason>"` skips a tool and prints the reason on every run.
+# `expect_output: true` marks a tool that always writes output on a target it can
+# work with; exit 0 + an empty file is then reported as a warning instead of looking
+# like a clean run. Only where an empty file is never the plain truth (pipeline:
+# _run_tool) — a tool that may simply find nothing must not carry it.
+# `stats: true` marks a tool that prints a JSON progress line on stderr (nuclei
+# -stats); its last one is kept with the result and requests that failed are reported.
+# `disabled: "<reason>"` skips the tool and prints the reason on every run.
 # `ok_exit_codes` lists extra exit codes that count as success (scanners such as
 # nuclei and dalfox exit 1 when they find something). Accepted only with output.
+# `validated_with` is the version this template and its parser (arsenal/parsers.py)
+# were checked against on a real target. `arsenal doctor` compares it with what is
+# installed and `arsenal run` warns before the first stage when they differ. A tool
+# without one has never been run on real output. The version is read from the tool
+# with `version_args` (default: `-version`), or from the package it was installed
+# with (pipx, pip --user), or — for a Go binary that prints none — from the binary.
+# To run a single tool on a target you are allowed to test, without its stage:
+#   arsenal run <engagement> --stage <its stage> --tool <name>
 
 asnmap:
   bin: asnmap
   aggregates: asn
-  expect_output: true    # always returns the ASN block for a resolvable domain
+  validated_with: "1.2.0"
+  # It once wrote an empty file and exited 0 on a resolvable domain (STATUS.md).
+  # A name without an address record gives the same picture: the warning says both.
+  expect_output: true
   commands:
     - "asnmap -d {domain} -silent -json -o {outfile}"
 
 subfinder:
   bin: subfinder
   aggregates: subdomains
+  validated_with: "2.17.0"
   commands:
     - "subfinder -d {domain} -all -silent -o {outfile}"
 
 amass:
   bin: amass
   aggregates: subdomains
+  validated_with: "5.1.3"
   # amass v5 (installed: 5.1.3) is two commands around a collection engine, run in
   # this order by the pipeline (see pipeline._amass):
   #   1. enum: the engine collects into amass's own database (~/.config/amass/asset.db)
@@ -38,9 +58,32 @@ amass:
     - "amass enum -d {domain} -silent -timeout 5"
     - "amass subs -d {domain} -names > '{outfile}'"
 
+theHarvester:
+  bin: theHarvester
+  validated_with: "4.11.1"
+  # Names, hosts, addresses and e-mail addresses from public sources. With `-b all`
+  # it took 170 s on testasp.vulnweb.com, most of it sources that answer late or
+  # want an API key, so the passive stage runs it beside its other tools.
+  # `-f` is a file-name prefix: the tool writes <prefix>.json and <prefix>.xml.
+  # 4.11.1 is the last release that runs on Python 3.12; its master needs 3.14 and uv.
+  commands:
+    - "theHarvester -d {domain} -b all -f {outprefix}"
+
+dnsreaper:
+  bin: dnsreaper
+  validated_with: "2.0.3"
+  # Subdomain takeover check on the names the sources found (`file`: one per line).
+  # dnsReaper has no package to install — it runs from a checkout (README, "What
+  # else it needs") — and prints no version: `arsenal doctor` cannot read one.
+  # Without `--out` it drops results.csv into the current directory, so it is named.
+  # The JSON file stays empty when there is nothing to take over.
+  commands:
+    - "dnsreaper file --filename '{infile}' --out '{outfile}' --out-format json --nocolour"
+
 alterx:
   bin: alterx
   aggregates: subdomains
+  validated_with: "0.1.0"
   # expands permutations from known subs; resolved by puredns.
   # alterx v0.1.0 does not read a file passed to -l; the list goes in on stdin.
   commands:
@@ -49,6 +92,8 @@ alterx:
 puredns:
   bin: puredns
   aggregates: resolved
+  validated_with: "2.1.1"
+  version_args: ["--version"]      # `-version` is not a flag of this one
   sends_traffic: true   # DNS resolution against resolvers, not the target web app
   commands:
     - "puredns resolve {infile} -r {resolvers} -q --write {outfile}"
@@ -56,13 +101,17 @@ puredns:
 dnsx:
   bin: dnsx
   aggregates: resolved
-  expect_output: true    # writes a record for every name that resolves
+  validated_with: "1.3.1"
+  # Not `expect_output`: for a name that does not resolve, nothing written is the
+  # truth. That it writes nothing although puredns resolved names of the same list
+  # a moment before is reported by the active stage (pipeline: _resolve_names).
   commands:
     - "dnsx -l {infile} -silent -a -aaaa -cname -resp -json -o {outfile}"
 
 naabu:
   bin: naabu
   aggregates: ports
+  validated_with: "2.7.0"
   sends_traffic: true
   commands:
     - "naabu -l {infile} -top-ports 1000 -exclude-cdn -rate {rate} -silent -json -o {outfile}"
@@ -70,6 +119,8 @@ naabu:
 nmap:
   bin: nmap
   aggregates: services
+  validated_with: "7.80"
+  version_args: ["--version"]
   sends_traffic: true
   # driven per-host by the active stage from naabu results
   commands:
@@ -78,66 +129,116 @@ nmap:
 httpx:
   bin: httpx
   aggregates: live
+  validated_with: "1.13.0"
   sends_traffic: true
-  expect_output: true    # writes a line for every host that answers
+  # Not `expect_output`: on a host whose open port speaks no HTTP, nothing written
+  # is the finding, and the active stage says so in its own words.
   commands:
     - "httpx -l {infile} -td -title -sc -cl -favicon -tls-grab -cdn -fr -json -o {outfile}"
 
 gau:
   bin: gau
   aggregates: urls
+  validated_with: "2.2.4"
+  version_args: ["--version"]
   commands:
     - "gau --threads {threads} --o {outfile} {domain}"
 
 waymore:
   bin: waymore
   aggregates: urls
+  validated_with: "8.9"
   commands:
     - "waymore -i {domain} -mode U -oU {outfile}"
 
 urlfinder:
   bin: urlfinder
   aggregates: urls
+  validated_with: "0.0.3"
   commands:
     - "urlfinder -d {domain} -silent -o {outfile}"
 
 katana:
   bin: katana
   aggregates: urls
+  validated_with: "1.8.0"
   sends_traffic: true
   commands:
     - "katana -list {infile} -jc -jsl -headless -d 4 -kf all -rl {rate} -silent -o {outfile}"
 
+# ---- the JavaScript passes -------------------------------------------------
+# All four read the local copies pipeline._fetch_scripts made in recon/js/ — each
+# script is downloaded once, at the profile's rate, and nothing below touches the
+# target. {infile} is the manifest it writes there: a script's URL, a tab, its file.
+# One jsluice run per file, so a path found in a file is tied to the file it came
+# from. On a local file jsluice names nothing, so each run is preceded by a line
+# `@@ <url>` that says which script the lines after it came from.
+
 jsluice:
   bin: jsluice
   aggregates: js
-  # One jsluice run per JS URL, so relative paths it finds (/api/x) are resolved
-  # against the file they came from — a bare relative path has no host and the scope
-  # guard would drop it. `-u` prints each URL once per file. (In this jsluice build
-  # -I means "ignore string literals", not "input file".)
+  validated_with: "0.0.0-20240110145140-0ddfab153e06"    # the Go module version in the binary
+  # Relative paths it finds (/api/x) are resolved against the file they came from:
+  # a bare relative path has no host and the scope guard would drop it. `-u` prints
+  # each URL once per file. (In this jsluice build -I means "ignore string literals",
+  # not "input file".)
   commands:
     - >-
-      while read -r u; do jsluice urls -u -R "$u" "$u"; done
+      while IFS="$(printf '\t')" read -r u f; do jsluice urls -u -R "$u" "$f"; done
       < '{infile}' > '{outfile}'
 
 jsluice-strings:
   bin: jsluice
   aggregates: js
-  # The string literals of a JS file that are paths: how a single-page app names
-  # its API ("/api/Users", "/rest/admin"). `jsluice urls` reports what looks like a
+  # The string literals of a script that are paths: how a single-page app names its
+  # API ("/api/Users", "/rest/admin"). `jsluice urls` reports only what looks like a
   # URL — a host, an extension, a parameter — so on a 1.2 MB bundle holding 42 API
-  # paths it returned the 4 chunk imports and nothing else. One run per JS URL;
-  # `-f` keeps the file in each line, and its origin is what turns a bare path
-  # into a URL the scope guard can check (parsers.py: jsluice_strings).
+  # paths it returned the 4 chunk imports and nothing else.
   commands:
     - >-
-      while read -r u; do jsluice query
-      -q '(string) @matches (template_string) @matches' -f "$u"; done
+      while IFS="$(printf '\t')" read -r u f; do printf '@@ %s\n' "$u";
+      jsluice query -q '(string) @matches (template_string) @matches' "$f"; done
       < '{infile}' > '{outfile}'
+
+jsluice-methods:
+  bin: jsluice
+  aggregates: js
+  # A path with the verb that carries it. On a local file jsluice prints one JSON
+  # object per match with a key per capture, so the callee (`fn`) and its whole
+  # first argument (`arg`) come out together, e.g.
+  #   {"fn":"this.http.post","arg":"this.hostServer + `/rest/user/login`"}
+  # The argument is captured whole, not as a string literal, because a single-page
+  # app builds its URLs by concatenation. One query cannot say "either shape of
+  # callee", so there are two: `client.post(…)` and `fetch(path, {method: "POST"})`.
+  # This jsluice build ignores predicates such as #match?, so the parser keeps the
+  # HTTP verbs and drops the rest (.get is also localStorage, a header bag, a store).
+  commands:
+    - >-
+      while IFS="$(printf '\t')" read -r u f; do printf '@@ %s\n' "$u";
+      jsluice query -q '(call_expression function: [(identifier) (member_expression
+      property: (property_identifier))] @fn arguments: (arguments .
+      [(string) (template_string) (binary_expression)] @arg))' "$f";
+      jsluice query -q '(call_expression function: [(identifier) (member_expression
+      property: (property_identifier))] @fn arguments: (arguments .
+      [(string) (template_string) (binary_expression)] @arg (object (pair key:
+      (property_identifier) @key value: (string) @verb))))' "$f"; done
+      < '{infile}' > '{outfile}'
+
+jsluice-secrets:
+  bin: jsluice
+  aggregates: secrets
+  # jsluice's own `secrets` mode. Its output holds the secret itself; the parser
+  # stores the kind of secret and the script it is in, never the value.
+  commands:
+    - >-
+      while IFS="$(printf '\t')" read -r u f; do printf '@@ %s\n' "$u";
+      jsluice secrets "$f"; done < '{infile}' > '{outfile}'
 
 xnLinkFinder:
   bin: xnLinkFinder
   aggregates: js
+  validated_with: "8.2"
+  sends_traffic: true   # confirms each link it reports with a request (-sp)
   # Disabled after the first run on a single-page app (Juice Shop), for three
   # reasons found on the real tool (v8.2):
   #  - It never ran inside arsenal. The tool takes its input from -i only when
@@ -161,6 +262,8 @@ xnLinkFinder:
 trufflehog:
   bin: trufflehog
   aggregates: secrets
+  validated_with: "3.99.9"
+  version_args: ["--version"]
   # github org scan; {target} = org name, set in scope.yaml github_org.
   # --no-update is required: 3.9x tries to replace its own binary on every run and
   # exits 1 before scanning when /usr/local/bin is not user-writable.
@@ -170,6 +273,8 @@ trufflehog:
 ffuf:
   bin: ffuf
   aggregates: content
+  validated_with: "2.1.0-dev"       # what `ffuf -V` prints; built from module v2.3.0
+  version_args: ["-V"]
   sends_traffic: true
   commands:
     - "ffuf -u {target}/FUZZ -w {wordlist} -ac -mc all -fc 404 -rate {rate} -t {threads} -of json -o {outfile} -s"
@@ -177,6 +282,8 @@ ffuf:
 feroxbuster:
   bin: feroxbuster
   aggregates: content
+  validated_with: "2.14.0"
+  version_args: ["--version"]
   sends_traffic: true
   # --depth 4 is the ceiling; the pipeline lowers it to the profile's fuzz_depth
   # (quick: 1, standard: 2, deep: 4). Recursion multiplies requests per directory.
@@ -186,6 +293,7 @@ feroxbuster:
 arjun:
   bin: arjun
   aggregates: params
+  validated_with: "2.2.7"
   sends_traffic: true
   # --rate-limit: arjun 2.2.7 has the option, and without it the only brake on it is
   # the thread count — it ignored the engagement's rate ceiling.
@@ -195,6 +303,7 @@ arjun:
 wafw00f:
   bin: wafw00f
   aggregates: waf
+  validated_with: "2.4.2"
   sends_traffic: true
   commands:
     - "wafw00f {target} -o {outfile} -f json"
@@ -203,6 +312,7 @@ tlsx:
   bin: tlsx
   aggregates: tls
   sends_traffic: true
+  # never validated: it has only run on plain-http targets, so its parser has seen no real output
   commands:
     - "tlsx -l {infile} -silent -json -cipher -tls-version -expired -self-signed -mismatched -o {outfile}"
 
@@ -223,14 +333,31 @@ wpscan:
 nuclei:
   bin: nuclei
   aggregates: vulns
+  validated_with: "3.11.1"
   sends_traffic: true
   ok_exit_codes: [0, 1]   # exits 1 when it reports findings
+  # Which templates run is the profile's choice (profiles.yaml: nuclei); without a
+  # set there, {nuclei_args} is `-as`, nuclei's automatic mode. `-duc`: no update
+  # check, so no templates are downloaded in the middle of an engagement. Nothing
+  # filters by severity any more: `info` findings are recon and are kept, each in
+  # its own kind (parsers.py: nuclei).
+  # It runs on the live hosts, not on every endpoint: on Juice Shop the exposures
+  # set over nine fuzzed endpoints took 367 s, reported four false positives and
+  # missed the one real exposure.
+  # `-stats`, with `-silent`: one JSON line on stderr every few seconds, the last
+  # one counting requests, errors and matches. Without it a target that never
+  # answered looks like a clean scan — no finding, exit 0, and nothing said (nuclei
+  # v3.11.1, 11 Dec, in a lab under load; the failed requests show with -verbose
+  # only, which cannot be combined with -silent). `stats: true` keeps that line.
+  stats: true
   commands:
-    - "nuclei -l {infile} -as -rl {rate} -severity low,medium,high,critical -j -o {outfile} -silent"
+    - "nuclei -l {infile} -jsonl -o {outfile} -silent -stats -duc -rl {rate} {nuclei_args}"
 
 dalfox:
   bin: dalfox
   aggregates: xss
+  validated_with: "3.3.0"
+  version_args: ["version"]
   sends_traffic: true
   # dalfox v3.3 (rewritten CLI): the list goes to `scan -i file`, not `file`. It is
   # unlimited by default (50 workers), so --rate-limit carries the engagement ceiling.

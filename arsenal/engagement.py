@@ -23,6 +23,14 @@ class Engagement:
         # an engagement scoped to an address keeps it as an 'ip' asset found by "scope"
         for ip in sorted(self.scope.known_ips, key=str):
             self.store.add("ip", str(ip), "scope")
+        # An address the pipeline resolved from an in-scope name earlier in this
+        # engagement is still a known one in a later run — not only in the run that
+        # resolved it (scope.known_ips lives for the process). Without this the IP
+        # theHarvester names for the target is dropped as out of scope in any stage
+        # that does not resolve it again.
+        for row in self.store.rows("ip"):
+            if set(row["tools"]) & set(self._IP_DERIVED_TOOLS):
+                self.scope.register_ip(row["value"])
         self.runner = Runner(self.dir, dry_run=dry_run)
         for sub in ("recon", "scans", "evidence", "loot"):
             (self.dir / sub).mkdir(parents=True, exist_ok=True)
@@ -42,10 +50,16 @@ class Engagement:
         wl = self.scope_cfg.get("wordlist") or self.profile.get("wordlist")
         return str(config.resolve_path(wl))
 
+    @property
+    def rate(self) -> int:
+        """Requests per second anything in this engagement may send: the profile's
+        rate, under the ceiling of scope.yaml `rate_limit`."""
+        return max(1, min(int(self.profile["rate"]), int(self.scope_cfg.get("rate_limit", 10_000))))
+
     def subs(self, extra: dict | None = None) -> dict:
         base = {
             "domain": self.scope_cfg.get("domain", ""),
-            "rate": str(min(self.profile["rate"], self.scope_cfg.get("rate_limit", 10_000))),
+            "rate": str(self.rate),
             "threads": str(self.profile["threads"]),
             "resolvers": self.resolvers(),
             "wordlist": self.wordlist(),
@@ -74,7 +88,7 @@ class Engagement:
                 if kind in ("ip", "port"):
                     self.scope.register_ip((data or {}).get("ip") or value)
         for kind, value, data in tuples:
-            if kind in ("url", "live", "resolved", "subdomain", "ip", "port"):
+            if kind in ("url", "live", "resolved", "subdomain", "ip", "port", "endpoint", "takeover"):
                 if scope_filter and not self.scope.allows(value):
                     dropped += 1
                     self._drop(kind, value, tool)

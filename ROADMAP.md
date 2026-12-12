@@ -1,25 +1,30 @@
 # arsenal — roadmap
 
-_As of 10 Dec 2026 · v1.4.0_
+_As of 11 Dec 2026 · v1.5.0_
 
 Where the project is going, and why. What works today and what is not verified is
 in [STATUS.md](STATUS.md); how to install and use it is in [README.md](README.md).
 
 ## Where it is
 
-v1.4.0. The five stages have run end to end on two different kinds of real target —
+v1.5.0. The five stages have run end to end on two different kinds of real target —
 a classic multi-page site (testasp.vulnweb.com) and a single-page app on an IP
-address and port (OWASP Juice Shop) — and 124 tests hold the behaviour those runs
+address and port (OWASP Juice Shop) — and 261 tests hold the behaviour those runs
 exposed.
+
+v1.5 closed the gaps those runs had left. It is the first version that reads what a
+tool says about a target instead of only what it found: the version it is, how many
+of its requests failed, and the difference between *nothing found*, *could not
+ask*, and *the target stopped answering*.
 
 | Stage | What it does today | What is missing |
 | --- | --- | --- |
-| passive | Subdomains from public sources and ASN ranges, archived URLs, secrets in a GitHub org | Nothing for a private address. No search-engine or GitHub code dorking, no Shodan or Censys. The passive sources need API keys for real volume. |
-| active | Name permutation and resolution, port scan, service detection, web probe — for a name, or for an address with named ports | The top 1,000 ports unless `ports:` names others |
-| crawl | Headless browser crawl; endpoints and parameters from JavaScript, including the bare API paths of a single-page app | No HTTP methods. An endpoint whose path holds an expression in the middle is dropped. |
-| discover | Content discovery, parameter discovery on the endpoints already known, WAF detection, TLS audit | feroxbuster has not completed a run at its current depth. The TLS parser has never seen real output. |
-| scan | nuclei in automatic mode, dalfox on every parameterised endpoint | **nuclei's automatic mode found nothing on an application built to be vulnerable**: it names the product and stops. No SQL-injection, SSRF or access-control testing — those stay manual, by design. |
-| after | Candidate lists by bug class, a report, Excel tracker sync, a Burp feed | `arsenal burp` has never talked to a real Burp |
+| passive | Names and addresses from public sources (subfinder, theHarvester, amass, side by side), ASN ranges, subdomain takeovers (dnsReaper), archived URLs, secrets in a GitHub org | Nothing for a private address. No search-engine or GitHub code dorking, no Shodan or Censys. The passive sources need API keys for real volume. dnsReaper has only run on names with nothing to take over. |
+| active | Name permutation and resolution, port scan, service detection, web probe — for a name, or for an address with named ports. Stops with the reason when no name in scope resolves | The top 1,000 ports unless `ports:` names others |
+| crawl | Headless browser crawl, then four passes over a copy of every script: URLs, bare API paths, the method a script calls a path with, secrets | No request bodies, headers or authentication. An endpoint whose path holds an expression in the middle is dropped. |
+| discover | Content discovery, parameter discovery on the endpoints already known, a directory-listing check, WAF detection, TLS audit | feroxbuster has not completed a run at its current depth. The TLS parser has never seen real output. |
+| scan | nuclei with a template set per profile — 13 findings on Juice Shop, where automatic mode found none — and dalfox on every parameterised endpoint. Failed requests are counted and reported | No SQL-injection, SSRF or access-control testing: those stay manual, by design. The `standard` and `deep` template sets have never run on a target. |
+| after | Candidate lists by bug class, a report, Excel tracker sync, a Burp feed of the application's own URLs | `arsenal burp` has not reached a real Burp from WSL: a listener on Windows' loopback is behind the Windows firewall, as seen from WSL |
 
 ## What does not change
 
@@ -31,39 +36,45 @@ exposed.
 - **Validated on real output.** A command template or a parser counts as working
   only after it has run against the installed tool version on a real target. Most of
   the bugs in STATUS.md came from templates written for documented or older tool
-  versions and never run; that is why the README pins them.
-- **A target that answers nothing is reported, not glossed over.** A stage that ends
-  with nothing usable is marked `failed`, and `arsenal run` exits with code 1.
+  versions and never run; that is why the README pins them, and why
+  `arsenal doctor` now compares what is installed with what was validated.
+- **A "nothing" says why.** A tool that found nothing, a tool whose requests
+  failed, and a target that stopped answering are three different reports, and
+  arsenal keeps them apart. A stage that ends with nothing usable is marked
+  `failed`, and `arsenal run` exits with code 1.
 - **AI stays human-in-the-loop.** The model analyses and proposes; a person runs it.
   `ai.allowed` in `scope.yaml` is the gate.
 
-## What comes next
+## What came out of v1.5
 
-### v1.5 — close the gaps the runs exposed
-- **`arsenal doctor` checks tool versions** against the ones each template and
-  parser was validated with (a `validated_with` version per tool in `tools.yaml`).
-- **nuclei template sets per profile**: automatic for `quick`; exposures, misconfig,
-  default-login and takeover tags for `standard`; the full set for `deep`. Run it on
-  the known endpoints as well as on the hosts. Decide how `info` findings are shown:
-  the product name is recon, not a vulnerability, and today it is thrown away.
-- **Re-run a single tool** without re-running its stage
-  (`arsenal run <name> --tool <t>`). The Juice Shop discover stage had to be
-  finished by hand after the target restarted.
-- **Feed `arsenal burp` clean URLs** (candidates and the filtered store), not
-  everything.
-- **API endpoints with their methods**: `jsluice urls` reports methods; the strings
-  pass could pair a path with the `get` or `post` call that carries it.
-- **A gentler default for targets that matter.** A lab application restarted under
-  content discovery at 100 req/s with 40 parallel connections; the cause was never
-  found.
-- **Parallel passive stage**; time caps for amass and waymore in `quick`.
-- dnsreaper (subdomain takeover), `jsluice secrets` mode, theHarvester.
+The list is in STATUS.md section 4.4. What it adds up to: three habits for whatever
+is added next.
+
+- **Ask the tool what it did, not only what it found.** nuclei `-stats` turned
+  "no findings" on a target that never answered into a count of failed requests.
+- **An empty result is a sentence, not a warning.** dnsReaper finding nothing to
+  take over had ended a run as "1 tool problem".
+- **A misspelt domain is one line, not three tool failures.** The active stage stops
+  with the reason.
+
+## What comes next
 
 ### v1.6 — external intelligence (a new `surface` stage)
 - Shodan, Censys or Netlas by domain and CIDR; keys in
   `~/.config/arsenal/keys.yaml`, outside the repo.
 - GitHub code-search dorking across all of GitHub, not only the org (needs a PAT).
 - subfinder API keys; search-engine dork *lists* for manual review (no scraping).
+
+### v1.6 — finish what v1.5 started
+- **Count requests and failures for every tool that sends traffic.** nuclei's are
+  read now; ffuf, feroxbuster, httpx and katana each print progress of their own,
+  and none of it is read.
+- **A Burp listener WSL can reach.** `arsenal doctor` could say whether the Windows
+  host's address and port answer from here, so it is known before a feed, not after.
+- **Run `standard`, `deep` and `stealth` on a target**, and the `standard` and
+  `deep` nuclei sets: they exist, their commands are checked by tests, and none has
+  ever run.
+- tlsx on a target with TLS; dnsReaper on a name with something to take over.
 
 ### v1.7 — bug-bounty operating model
 - `arsenal watch`: scheduled re-runs, a diff against the store (`first_seen` is
@@ -85,19 +96,22 @@ exposed.
 Read this before trusting a "0 findings" or an empty list. STATUS.md section 7 has
 the detail.
 
-- Only the `quick` profile has ever run on a target.
-- nuclei in automatic mode (see the table above).
-- feroxbuster at its current depth; the tlsx parser; trufflehog, graphw00f and
-  wpscan on real data.
-- `arsenal burp` against a real Burp listener; `arsenal triage` with
-  `ai.allowed: true`.
-- A target that is not a lab restarted under content discovery once.
+- Only the `quick` profile has ever run on a target. `standard`, `deep` and
+  `stealth` never have, nor have the `standard` and `deep` nuclei sets.
+- feroxbuster at its current depth; the tlsx parser (tlsx has only run on
+  plain-HTTP targets); trufflehog, graphw00f and wpscan on real data.
+- `arsenal burp` from WSL to a real Burp. The URLs it sends were fed to Burp from
+  the Windows side (80 of 80 went through); the hop from WSL was stopped by the
+  Windows firewall.
+- `arsenal triage` with `ai.allowed: true`.
+- A target that is not a lab restarted under content discovery once (5 Dec). The
+  fuzzers now stop when the target stops answering; nothing else changed.
 
 ## Picking something up
 
 - **To add a tool:** an entry in `config/tools.yaml`, a parser in
-  `arsenal/parsers.py` if its output format is new, and a test built from a real
-  line of its output.
+  `arsenal/parsers.py` if its output format is new, a `validated_with` version once
+  it has run on a real target, and a test built from a real line of its output.
 - **To say it works:** run the stage against a target you are allowed to test, with
   the tool version you installed. Then run the tests:
   `python3 -m unittest discover -s tests -p 'test_*.py'`.

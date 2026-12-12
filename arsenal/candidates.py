@@ -131,13 +131,21 @@ _CLEAN_PATH = re.compile(r"^[A-Za-z0-9_./~-]*$")
 # fed to katana as seeds, 300 of them produced 264 junk links (testasp.vulnweb.com).
 _EMBEDDED_EXT = (".txt", ".js", ".html", ".htm", ".asp", ".aspx", ".php", ".css", ".gif",
                  ".jpg", ".jpeg", ".png")
+# The path of an endpoint, more loosely than for a crawler: percent-encoding is allowed.
+_ENDPOINT_PATH = re.compile(r"^[A-Za-z0-9_.~/%-]*$")
 
 
-def _plausible_endpoint_path(path: str) -> bool:
-    if not _CLEAN_PATH.fullmatch(path):
-        return False
-    return not any(ext in seg and not seg.endswith(ext)
-                   for seg in path.split("/") for ext in _EMBEDDED_EXT)
+def _embedded_extension(path: str) -> bool:
+    """A file extension buried inside a segment: "/t/fit.txt5-Excellent",
+    "/Login.asp[/url]" — the shape of archive junk on a scanned target."""
+    return any(ext in seg and not seg.endswith(ext)
+               for seg in path.split("/") for ext in _EMBEDDED_EXT)
+
+
+def plausible_endpoint_path(path: str) -> bool:
+    """A path a crawler and a request can be pointed at: plain ASCII name
+    characters, and no file extension buried inside a segment."""
+    return bool(_CLEAN_PATH.fullmatch(path)) and not _embedded_extension(path)
 
 
 def crawl_seeds(eng, live: list[str]) -> list[str]:
@@ -151,7 +159,7 @@ def crawl_seeds(eng, live: list[str]) -> list[str]:
         p = urlparse(u)
         if p.query or JUNK.search(u) or CONTROL.search(u) or TRANSPORT.search(p.path):
             continue
-        if os.path.splitext(p.path)[1] in STATIC_EXT or not _plausible_endpoint_path(p.path):
+        if os.path.splitext(p.path)[1] in STATIC_EXT or not plausible_endpoint_path(p.path):
             continue
         if f"{p.scheme}://{p.netloc}" in origins and u not in seen:
             seen.add(u)
@@ -176,11 +184,13 @@ def _plain_host(url: str) -> str:
 
 
 def _analyze(eng) -> dict:
-    """bucket -> {pattern_key: [urls]} for clean patterns, plus '_all' raw lists."""
+    """bucket -> {pattern_key: [urls]} for clean patterns, plus '_all' raw lists,
+    plus the URLs that are endpoints of the application at all ("clean")."""
     urls = set(eng.store.values("url")) | set(eng.store.values("live"))
     urls |= {p for p in eng.store.values("param") if "?" in p}
     groups = {b: {} for b in ALL_BUCKETS}
     raw = {b: set() for b in ALL_BUCKETS}
+    clean = set()
     for u in urls:
         try:
             p = urlparse(u)
@@ -195,12 +205,16 @@ def _analyze(eng) -> dict:
         path = (p.path or "/").lower()
         if os.path.splitext(path)[1] in STATIC_EXT:
             continue
+        # an endpoint of the application at all: no junk anywhere, and a path made of
+        # name characters (percent-encoding allowed) with no extension buried in a segment
+        if not JUNK.search(u) and _ENDPOINT_PATH.fullmatch(p.path or "/") and not _embedded_extension(p.path or ""):
+            clean.add(u)
+        path_junk = bool(JUNK.search(p.path or ""))
         hits = [b for b, hints in BUCKETS.items() if any(x in hints for x in params)]
         if "lfi" not in hits and any(_looks_like_file_path(v) for vals in qs.values() for v in vals):
             hits.append("lfi")
         if params:
             hits.append("params")
-        path_junk = bool(JUNK.search(p.path or ""))
         if not path_junk:
             toks = _tokens(path)
             if toks & UPLOAD_HINTS:
@@ -216,7 +230,15 @@ def _analyze(eng) -> dict:
             raw[b].add(u)
             if not path_junk:           # payload-in-path URLs are not real endpoints
                 groups[b].setdefault(key, []).append(u)
-    return {"groups": groups, "raw": raw}
+    return {"groups": groups, "raw": raw, "clean": clean}
+
+
+def clean_urls(eng) -> set[str]:
+    """The URLs and live hosts of the store that are endpoints of the application:
+    no archive junk, no payload in the path, no transport handshake, no static
+    file. What `arsenal burp` is fed, so that Burp's site map fills with the
+    application and not with what other people's scans left behind."""
+    return _analyze(eng)["clean"]
 
 
 def _sample(urls: list, key=None) -> str:

@@ -138,23 +138,114 @@ def _js_endpoint(value: str) -> str | None:
     return f"{path}?{query}" if query else path
 
 
+def _script_lines(path: Path):
+    """(origin url, line) for every line of a jsluice pass over local files.
+    The command (tools.yaml) prints `@@ <url>` before each file's output: on a
+    local file jsluice itself names nothing — it names a file only when it fetched
+    the URL itself, which used to mean downloading every file once per pass."""
+    origin = None
+    for line in _lines(path):
+        if line.startswith("@@ "):
+            origin = line[3:]
+        elif origin:
+            yield origin, line
+
+
+def _origin_root(url: str) -> str | None:
+    """scheme://host:port of a script's URL, or None when it is not a web URL."""
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc}" if p.scheme in ("http", "https") and p.netloc else None
+
+
+def _script_json(path: Path):
+    """(origin url, its root, the decoded line) for every JSON line a jsluice pass
+    wrote under a web origin."""
+    for origin, line in _script_lines(path):
+        root = _origin_root(origin)
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue            # a line cut short by a multi-line template literal
+        if root:
+            yield origin, root, obj
+
+
 def jsluice_strings(path: Path):
-    """jsluice query -f: one JSON object per string found in a JS file, with the
-    file it came from (filename, matches). `jsluice urls` reports only what looks
-    like a URL — a host, an extension, a parameter — and a single-page app names
-    its API with bare paths instead: 4 results from a 1.2 MB bundle holding 42."""
+    """jsluice query for string and template literals: one JSON-encoded value per
+    line — `"/api/Users"`, "`/rest/admin`" (a template keeps its backticks) — with
+    `&` and the like written the way JSON writes them, so each line is decoded
+    here. `jsluice urls` reports only what looks like a URL — a host, an
+    extension, a parameter — and a single-page app names its API with bare paths
+    instead: 4 results from a 1.2 MB bundle holding 42."""
     seen = set()
-    for obj in _json_lines(path):
-        file = urlparse(obj.get("filename") or "")
-        if file.scheme not in ("http", "https") or not file.netloc:
-            continue            # a local file name: no host to scope-check the path against
-        endpoint = _js_endpoint((obj.get("matches") or "").strip())
+    for origin, root, value in _script_json(path):
+        if not isinstance(value, str):
+            continue
+        endpoint = _js_endpoint(value)
         if not endpoint or os.path.splitext(endpoint)[1].lower() in STATIC_EXT:
             continue
-        url = f"{file.scheme}://{file.netloc}{endpoint}"
+        url = f"{root}{endpoint}"
         if url not in seen:
             seen.add(url)
-            yield ("url", url, {"from": "js", "file": obj["filename"]})
+            yield ("url", url, {"from": "js", "file": origin})
+
+
+_HTTP_METHODS = frozenset(("get", "post", "put", "patch", "delete", "head", "options"))
+_JS_LITERAL = re.compile(r"`[^`]*`|\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'")
+
+
+def _js_literals(arg: str) -> list[str]:
+    """The string and template literals of a call's first argument, in order:
+    `this.host + "/api/Users/" + id` becomes ['"/api/Users/"'].
+    A string passed on its own comes without its quotes — `fetch("/api/x")` gives
+    `/api/x` — so a bare root-relative argument is the literal itself."""
+    literals = [m.group(0) for m in _JS_LITERAL.finditer(arg)]
+    if arg.startswith("/") and not literals:
+        literals.append(arg)
+    return literals
+
+
+def jsluice_methods(path: Path):
+    """jsluice query for the call that carries a path: one JSON object per call
+    with the callee (`fn`: "this.http.post", "fetch") and its whole first argument
+    (`arg`: the source as written). A single-page app names its API as
+    `this.http.get(this.hostServer + "/rest/user/login")`, so the path is taken
+    from the literals inside the argument — the first one that is a path.
+    Only HTTP verbs count: `.get` is also localStorage, a header bag, a store.
+    One row per URL, with every method it was called with."""
+    found = {}
+    for origin, root, obj in _script_json(path):
+        if not isinstance(obj, dict):
+            continue
+        method = str(obj.get("fn") or "").rsplit(".", 1)[-1].lower()
+        if method == "fetch":           # fetch(path, {method: "POST"}); without the object, a GET
+            method = str(obj.get("verb") or "get").lower()
+        if method not in _HTTP_METHODS:
+            continue
+        endpoint = next((e for e in map(_js_endpoint, _js_literals(str(obj.get("arg") or ""))) if e), None)
+        if not endpoint or os.path.splitext(endpoint)[1].lower() in STATIC_EXT:
+            continue
+        entry = found.setdefault(f"{root}{endpoint}", {"methods": set(), "file": origin})
+        entry["methods"].add(method.upper())
+    for url, entry in found.items():
+        yield ("endpoint", url, {"methods": sorted(entry["methods"]), "file": entry["file"]})
+
+
+def jsluice_secrets(path: Path):
+    """jsluice secrets: one JSON object per secret in a script — kind, severity,
+    context, and `data`, which holds the secret itself (shape from the tool's own
+    output on a file holding fake keys). As with trufflehog, the store and the
+    report get what was found and in which script, never the value: the script
+    itself stays on disk in recon/js/ for whoever tests it."""
+    seen = set()
+    for origin, root, obj in _script_json(path):
+        kind = obj.get("kind") if isinstance(obj, dict) else None
+        if not kind or (kind, origin) in seen:
+            continue
+        seen.add((kind, origin))
+        yield ("secret", f"{kind} in {origin}",
+               {"detector": kind, "file": origin, "source_type": "javascript",
+                "severity": (obj.get("severity") or "").lower() or None})
 
 
 def xnlink(path: Path):
@@ -207,19 +298,122 @@ def arjun(path: Path):
                    {"url": url, "params": params or [], "method": found.get("method")})
 
 
+_NUCLEI_VULN = frozenset(("critical", "high", "medium", "low"))
+
+
+def _nuclei_host(obj) -> str:
+    """Where a finding is, as nuclei says: the origin of the URL it matched. `host`
+    alone can be "172.24.77.67" for an application that lives on :3000."""
+    p = urlparse(str(obj.get("matched-at") or ""))
+    if p.scheme in ("http", "https") and p.netloc:
+        return f"{p.scheme}://{p.netloc}"
+    return obj.get("host") or obj.get("matched-at") or ""
+
+
 def nuclei(path: Path):
-    """nuclei -j: one JSON object per finding. The value is keyed on the finding name
-    and the host, not on `matched-at`: that can carry a random probe path (the IIS
-    short-name template matches on /<random>*~1*/a.aspx), and the store de-duplicates
-    on the value, so re-runs would pile up look-alike rows. The exact URL matched is
-    kept in the metadata."""
+    """nuclei -jsonl: one JSON object per match. Where it goes (v3.11.1, the quick
+    template set against Juice Shop):
+      vuln  severity low to critical — something to verify;
+      tech  an `info` from a technology template (tag `tech`): the product is recon,
+            not a vulnerability, and its name is in `matcher-name` ("google-font-api")
+            because the templates themselves are generic ("Wappalyzer Technology
+            Detection");
+      info  every other `info` — missing headers, exposed files, pages — one row per
+            matcher, so that eight missing headers are eight rows. Until v1.5 these
+            were thrown away.
+    The value is keyed on the finding name and the host, not on `matched-at`: that
+    can carry a random probe path (the IIS short-name template matches on
+    /<random>*~1*/a.aspx), and the store de-duplicates on the value, so re-runs
+    would pile up look-alike rows. The exact URL matched is kept in the metadata."""
+    found, order = {}, []
     for obj in _json_lines(path):
         info = obj.get("info") or {}
-        host = obj.get("host") or obj.get("matched-at", "")
-        yield ("vuln", f"{info.get('name','?')} @ {host}", {
-            "severity": info.get("severity"), "template": obj.get("template-id"),
+        name = info.get("name") or obj.get("template-id") or "?"
+        host = _nuclei_host(obj)
+        severity = (info.get("severity") or "unknown").lower()
+        template = str(obj.get("template") or "")
+        matcher = obj.get("matcher-name")
+        tags = info.get("tags") or []
+        tags = [t.strip().lower() for t in (tags.split(",") if isinstance(tags, str) else tags)]
+        if severity in _NUCLEI_VULN:
+            kind, label = "vuln", name
+        elif "tech" in tags:
+            kind, label = "tech", matcher or name
+        else:
+            kind, label = "info", f"{name} ({matcher})" if matcher else name
+        extracted = obj.get("extracted-results")
+        classification = info.get("classification") or {}
+        data = {
+            "severity": severity, "template": obj.get("template-id"),
+            "class": template.split("/")[1] if template.startswith("http/") and "/" in template else None,
             "matched": obj.get("matched-at"), "tags": info.get("tags"),
+            "matcher": [matcher] if matcher else [],
+            "extracted": [str(x) for x in extracted] if isinstance(extracted, list) else [],
+            "cve": [str(c) for c in (classification.get("cve-id") or [])[:5]],
+            "reference": [str(r) for r in (info.get("reference") or [])[:3]],
+        }
+        value = f"{label} @ {host}"
+        if value in found:              # the same finding, matched again: keep every detail
+            for key in ("matcher", "extracted"):
+                found[value][key] = sorted(set(found[value][key]) | set(data[key]))
+            continue
+        found[value] = data
+        order.append((kind, value))
+    for kind, value in order:
+        yield (kind, value, found[value])
+
+
+def dnsreaper(path: Path):
+    """dnsReaper 2.0.3 `--out-format json`: a JSON array of the takeovers found,
+    written one finding per line as they arrive; the file stays empty when there
+    are none. Shape from a real finding (an address under github.io that was never
+    claimed: signature github_pages, confidence CONFIRMED). Read line by line, so
+    a run that was killed keeps the findings it had already written."""
+    for line in _lines(path):
+        line = line.strip().lstrip("[,").rstrip("]")
+        if not line.startswith("{"):
+            continue
+        try:
+            f = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(f, dict) or not f.get("domain"):
+            continue
+        yield ("takeover", str(f["domain"]).strip().lower(), {
+            "service": f.get("signature"), "confidence": (f.get("confidence") or "").lower(),
+            "info": (f.get("info") or "").strip(), "cname": f.get("cname_records") or [],
+            "ns": f.get("ns_records") or [], "a": f.get("a_records") or [],
+            "more_info": f.get("more_info_url") or None,
         })
+
+
+def theharvester(path: Path):
+    """theHarvester 4.11.1 `-f <prefix>`: <prefix>.json, one object with the command
+    line and a list of strings per kind of result — ips, emails, hosts, vhosts,
+    interesting_urls, trello_urls, … — and only the lists that hold something
+    (keys from its own __main__.py; shape from a real run on
+    testasp.vulnweb.com, which found one address). An address a public source
+    attributes to the target is no licence to scan it: ingest() keeps it only when
+    the scope covers it, as with any other bare IP. People are left out: they are
+    not part of the attack surface."""
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="ignore") or "{}")
+    except json.JSONDecodeError:
+        return
+    if not isinstance(data, dict):
+        return
+    for key in ("hosts", "vhosts"):                      # "host", or "host:ip"
+        for host in data.get(key) or []:
+            yield ("subdomain", str(host).split("/")[0].split(":")[0].strip().lower(), {})
+    for ip in data.get("ips") or []:
+        yield ("ip", str(ip).strip(), {})
+    for key in ("interesting_urls", "trello_urls"):
+        for url in data.get(key) or []:
+            yield ("url", str(url).strip(), {})
+    for mail in data.get("emails") or []:
+        yield ("email", str(mail).strip().lower(), {})
 
 
 def dalfox(path: Path):
@@ -358,9 +552,11 @@ def feroxbuster(path: Path):
 # Map an aggregates-group to its parser. Several tools share a parser-by-format.
 PARSERS = {
     "asnmap": asnmap, "subfinder": subs, "amass": subs, "alterx": subs,
+    "theHarvester": theharvester, "dnsreaper": dnsreaper,
     "puredns": resolved, "dnsx": dnsx, "naabu": naabu, "httpx": httpx,
     "gau": urls, "waymore": urls, "urlfinder": urls, "katana": urls,
     "jsluice": jsluice, "jsluice-strings": jsluice_strings, "xnLinkFinder": xnlink,
+    "jsluice-methods": jsluice_methods, "jsluice-secrets": jsluice_secrets,
     "trufflehog": trufflehog,
     "arjun": arjun, "nuclei": nuclei, "dalfox": dalfox, "wafw00f": wafw00f,
     "tlsx": tlsx, "ffuf": ffuf, "feroxbuster": feroxbuster, "nmap": nmap,

@@ -4,6 +4,25 @@
 # fuzz_depth: how deep feroxbuster recurses into directories it finds (ffuf never
 # recurses). Each level multiplies the wordlist by the number of directories found:
 # at depth 4 the quick wordlist did not finish inside feroxbuster's 20-minute limit.
+#
+# caps: a ceiling, in seconds, on one run of a tool. A tool that hits it is killed,
+# its partial output kept, and a warning says so. It is for tools that can run for
+# an hour on a large target — waymore pages through an archive, amass collects
+# until nothing new arrives — so quick and standard have them and deep does not.
+#
+# nuclei: which templates the scan stage runs on the live hosts — folders under
+# nuclei's templates directory — and which it leaves out. Counted on this machine
+# against Juice Shop, one host, 60 requests a second:
+#   automatic mode (-as), the behaviour before v1.5:
+#         3 templates,  53 s, and only the product name
+#   exposures + misconfiguration + technologies:   2,897 templates,  97 s, 13 findings
+#   + vulnerabilities, miscellaneous, cnvd,
+#     exposed-panels, default-logins, takeovers:   5,975 templates, ~175 s
+#   all of http/ minus token-spray, credential-stuffing, osint:
+#                                               10,900 templates, not timed
+# Time grows with the number of live hosts. The three folders left out of every
+# profile do not test the target: token-spray and credential-stuffing send tokens
+# and password lists to third-party services, and osint queries external APIs.
 
 quick:
   rate: 150
@@ -12,6 +31,9 @@ quick:
   wordlist: wordlists/OneListForAll/onelistforallmicro.txt
   katana_depth: 2
   fuzz_depth: 1
+  caps: {waymore: 300, gau: 300, urlfinder: 300, amass: 600, theHarvester: 300}
+  nuclei:
+    templates: [http/exposures, http/misconfiguration, http/technologies]
   note: "fast sweep, small wordlist"
 
 standard:
@@ -21,6 +43,11 @@ standard:
   wordlist: wordlists/SecLists/Discovery/Web-Content/raft-medium-words.txt
   katana_depth: 4
   fuzz_depth: 2
+  caps: {waymore: 900, amass: 900, theHarvester: 600}
+  nuclei:
+    templates: [http/exposures, http/misconfiguration, http/technologies,
+                http/vulnerabilities, http/miscellaneous, http/cnvd,
+                http/exposed-panels, http/default-logins, http/takeovers]
   note: "default balanced run"
 
 deep:
@@ -30,6 +57,9 @@ deep:
   wordlist: wordlists/SecLists/Discovery/Web-Content/raft-large-words.txt
   katana_depth: 5
   fuzz_depth: 4
+  nuclei:
+    templates: [http]
+    exclude: [http/token-spray, http/credential-stuffing, http/osint]
   note: "all tools, large wordlist, slower"
 
 stealth:
@@ -39,4 +69,7 @@ stealth:
   wordlist: wordlists/OneListForAll/onelistforallmicro.txt
   katana_depth: 2
   fuzz_depth: 1
+  caps: {waymore: 300, gau: 300, urlfinder: 300, amass: 600, theHarvester: 300}
+  nuclei:
+    templates: [http/exposures, http/misconfiguration, http/technologies]
   note: "passive + light active only; no scanners/fuzzers"

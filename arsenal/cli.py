@@ -2,11 +2,12 @@
 from __future__ import annotations
 import sys
 from pathlib import Path
+import rich.markup
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import config, pipeline
+from . import config, pipeline, versions
 from .engagement import Engagement
 from . import integrations, report as report_mod
 from .candidates import write_candidates
@@ -83,17 +84,32 @@ def init(name: str, domain: str = typer.Option(..., "--domain", "-d"),
 @app.command()
 def run(name: str, profile: str = typer.Option("standard", "--profile", "-p"),
         stage: str = typer.Option(None, "--stage", "-s", help="run one stage only"),
+        tool: list[str] = typer.Option(None, "--tool",
+                                       help="run only this tool (or step: listing) inside its stage; repeatable"),
         force: bool = typer.Option(False, "--force"),
         dry: bool = typer.Option(False, "--dry-run")):
-    """Run the full pipeline (or a single --stage)."""
+    """Run the full pipeline (or a single --stage, or one --tool inside its stage).
+
+    A stage that is done is skipped, so a run can be resumed. --tool runs what was
+    named on what the stage already knows — `--stage discover --tool ffuf` fuzzes
+    without arjun, wafw00f or the rest — which is how a stage is finished by hand
+    after a tool or its target failed midway. The stage then counts as done."""
     eng = _eng(name, profile, dry)
     stages = [stage] if stage else pipeline.STAGES
     for st in stages:
         if st not in pipeline.STAGES:
             con.print(f"[red]unknown stage {st}[/red] (have: {', '.join(pipeline.STAGES)})")
             raise typer.Exit(1)
+    if tool:
+        try:
+            stages = pipeline.only_tools(eng, tool, stage)
+        except ValueError as e:
+            con.print(f"[red]{e}[/red]"); raise typer.Exit(1)
+    # before anything runs: a tool of a version arsenal was not tested with
+    for w in versions.warnings(eng.tools):
+        con.print(f"[yellow]⚠ {w}[/yellow]")
     pipeline.reset_warnings()
-    failed = [st for st in stages if not pipeline.run_stage(eng, st, _log, force=force)]
+    failed = [st for st in stages if not pipeline.run_stage(eng, st, _log, force=force or bool(tool))]
     n = write_candidates(eng)
     con.print(f"[green]candidate patterns[/green]: {n}  (full URL lists: candidates/*_all.txt)")
     report_mod.write_report(eng)
@@ -101,7 +117,8 @@ def run(name: str, profile: str = typer.Option("standard", "--profile", "-p"),
     if pipeline.WARNINGS:
         con.print(f"\n[yellow]⚠ {len(pipeline.WARNINGS)} tool problem(s) this run:[/yellow]")
         for w in pipeline.WARNINGS:
-            con.print(f"  [yellow]- {w}[/yellow]")
+            # a tool's stderr has brackets of its own ("[INF] …"): not Rich's markup
+            con.print(f"  [yellow]- {rich.markup.escape(w)}[/yellow]")
         con.print(f"  details: {eng.dir/'activity.log'} (stderr_tail on failed entries)")
     if failed:
         con.print(f"[red]✗ stage(s) ended with nothing usable:[/red] {', '.join(failed)} "
@@ -163,12 +180,14 @@ def sync(name: str):
 @app.command()
 def burp(name: str,
          proxy: str = typer.Option("http://127.0.0.1:8080", "--proxy",
-                                   help="Burp's listener as reachable from WSL")):
-    """Feed live hosts + candidate URLs through Burp. From WSL in NAT mode Burp on
-    Windows is not on 127.0.0.1: pass the Windows host's address, and make Burp
-    listen on all interfaces."""
+                                   help="Burp's listener as reachable from WSL"),
+         list_only: bool = typer.Option(False, "--list",
+                                        help="Print the URLs the feed would send, and send nothing")):
+    """Feed the application's URLs (live hosts, clean endpoints, candidates) through
+    Burp. From WSL in NAT mode Burp on Windows is not on 127.0.0.1: pass the Windows
+    host's address, and make Burp listen on it."""
     eng = _eng(name)
-    integrations.burp_feed(eng, _log, proxy=proxy)
+    integrations.burp_feed(eng, _log, proxy=proxy, list_only=list_only)
     eng.close()
 
 
@@ -182,25 +201,56 @@ def triage(name: str):
 
 @app.command()
 def doctor(profile: str = typer.Option("standard", "--profile")):
-    """Check tools, wordlists and resolvers are present."""
-    tools = config.load_tools()
+    """Check tools — present, and of the version they were validated with — plus
+    wordlists, resolvers and the profile's nuclei templates."""
     from .runner import Runner
+    tools = config.load_tools()
     con.print(f"base dir: [bold]{config.base_dir()}[/bold]")
+    shown = {"ok": "[green]ok[/green]", "differs": "[yellow]DIFFERS[/yellow]",
+             "unknown": "[yellow]version unknown[/yellow]",
+             "unpinned": "[green]ok[/green] [dim](never validated)[/dim]",
+             "missing": "[red]MISSING[/red]"}
+    rows = versions.check(tools)
     t = Table(title="tools")
-    t.add_column("tool"); t.add_column("binary"); t.add_column("status")
-    missing = 0
-    for name, spec in tools.items():
-        ok = Runner.have(spec["bin"])
-        missing += 0 if ok else 1
-        t.add_row(name, spec["bin"], "[green]ok[/green]" if ok else "[red]MISSING[/red]")
+    for col in ("tool", "binary", "status", "version", "validated with"):
+        t.add_column(col)
+    for r in rows:
+        t.add_row(r["tool"], r["bin"], shown[r["state"]], r["version"] or "", r["validated"] or "")
     con.print(t)
+    missing = sum(r["state"] == "missing" for r in rows)
+    differs = sum(r["state"] == "differs" for r in rows)
+    if missing:
+        con.print(f"\n[red]{missing} tool(s) missing[/red]")
+    else:
+        con.print("\n[green]all tools present[/green]")
+    if differs:
+        con.print(f"[yellow]{differs} tool(s) are not the version their template and parser were "
+                  f"validated with. A newer tool is often fine; when a stage reports nothing or "
+                  f"fails oddly, this is the first thing to look at.[/yellow]")
     # wordlist + resolvers
     profiles = config.load_profiles()
     wl = config.resolve_path(profiles[profile]["wordlist"])
     rs = config.resolve_path("wordlists/dns/resolvers-trusted.txt")
     con.print(f"wordlist ({profile}): {'[green]ok[/green]' if wl.exists() else '[red]MISSING[/red]'} {wl}")
     con.print(f"resolvers: {'[green]ok[/green]' if rs.exists() else '[red]MISSING[/red]'} {rs}")
-    con.print(f"\n{missing} tool(s) missing" if missing else "\n[green]all tools present[/green]")
+    # what the profile's scan stage will run
+    fake = type("Eng", (), {"profile": profiles[profile]})()
+    root = pipeline._nuclei_templates_root()
+    if root is None:
+        con.print(f"nuclei templates: [red]MISSING[/red] (not under {pipeline._NUCLEI_ROOTS[0]}; run `nuclei -ut`)")
+        return
+    try:
+        templates, exclude = pipeline.nuclei_selection(fake)
+    except ValueError as e:
+        con.print(f"nuclei templates: [red]{e}[/red]"); return
+    if not templates:
+        con.print(f"nuclei templates: [green]ok[/green] {root} · {profile} uses nuclei's automatic mode")
+        return
+    count = sum(1 for name in templates for _ in (root / name).rglob("*.yaml"))
+    off = sum(1 for name in exclude for _ in (root / name).rglob("*.yaml"))
+    con.print(f"nuclei templates: [green]ok[/green] {root} · {profile} runs {' + '.join(templates)}"
+              + (f" minus {', '.join(exclude)}" if exclude else "")
+              + f" — about {count - off:,} templates per host")
 
 
 @app.command()

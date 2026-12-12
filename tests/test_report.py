@@ -78,5 +78,70 @@ class TestCandidatesInReport(unittest.TestCase):
         self.assertEqual(md.count("rest/admin"), 0)
 
 
+def _row(kind, value, **data):
+    return {"kind": kind, "value": value, "tools": ["x"], "first_seen": 0, "data": data}
+
+
+class TestV15Sections(unittest.TestCase):
+    """What v1.5 started to keep, and so to report: directory listings,
+    informational findings, technologies, endpoints with their methods, takeovers."""
+
+    def test_directory_listings_with_what_they_show(self):
+        md = report.build_markdown(_eng(rows=[_row(
+            "listing", "http://target.com/ftp", status=200, title="listing directory /ftp",
+            entries=["quarantine/", "package.json.bak", "acquisitions.md"])]))
+        self.assertIn("## Directory listings", md)
+        self.assertIn("| `http://target.com/ftp` | listing directory /ftp | "
+                      "quarantine/, package.json.bak, acquisitions.md |", md)
+        self.assertIn("Nothing here was downloaded", md)
+
+    def test_informational_findings_sorted_by_class(self):
+        def info(label, cls, matched, **data):
+            # `class` cannot be a keyword argument
+            row = _row("info", f"{label} @ http://target.com", severity="info",
+                       matched=matched, matcher=[], extracted=[], cve=[])
+            row["data"].update({"class": cls, **data})
+            return row
+        rows = [info("robots.txt - Detect", "vulnerabilities", "http://target.com/robots.txt",
+                     extracted=["/ftp"]),
+                info("HTTP Missing Security Headers (content-security-policy)", "misconfiguration",
+                     "http://target.com/")]
+        md = report.build_markdown(_eng(rows=rows))
+        self.assertIn("## Informational findings (nuclei)", md)
+        self.assertIn("| misconfiguration | HTTP Missing Security Headers (content-security-policy) "
+                      "| http://target.com | `/` |  |", md)
+        self.assertIn("| vulnerabilities | robots.txt - Detect | http://target.com | `/robots.txt` | /ftp |", md)
+        self.assertLess(md.index("| misconfiguration"), md.index("| vulnerabilities"))
+
+    def test_technologies_by_host(self):
+        md = report.build_markdown(_eng(rows=[
+            _row("tech", "google-font-api @ http://target.com"),
+            _row("tech", "OWASP Juice Shop @ http://target.com")]))
+        self.assertIn("## Technologies (nuclei)", md)
+        self.assertIn("- http://target.com: OWASP Juice Shop, google-font-api", md)
+
+    def test_endpoints_and_their_methods(self):
+        md = report.build_markdown(_eng(rows=[
+            _row("endpoint", "http://target.com/api/Users", methods=["GET"], file="http://target.com/main.js"),
+            _row("endpoint", "http://target.com/rest/user/login", methods=["POST", "PUT"],
+                 file="http://target.com/main.js")]))
+        self.assertIn("## API endpoints and their methods (from JavaScript)", md)
+        self.assertIn("| GET | `http://target.com/api/Users` | main.js |", md)
+        self.assertIn("| POST, PUT | `http://target.com/rest/user/login` | main.js |", md)
+
+    def test_subdomain_takeovers(self):
+        md = report.build_markdown(_eng(rows=[_row(
+            "takeover", "lab.example.com", service="github_pages", confidence="confirmed",
+            info="The defined domain has CNAME records configured for Github Pages")]))
+        self.assertIn("## Subdomain takeovers (dnsReaper)", md)
+        self.assertIn("| lab.example.com | github_pages | confirmed | "
+                      "The defined domain has CNAME records configured for Github Pages |", md)
+
+    def test_a_pipe_in_a_finding_cannot_break_the_table(self):
+        md = report.build_markdown(_eng(rows=[
+            _row("info", "a|b @ http://target.com", **{"class": "x", "matched": "http://target.com/p|q"})]))
+        self.assertIn("| x | a/b | http://target.com | `/p/q` |", md)
+
+
 if __name__ == "__main__":
     unittest.main()
