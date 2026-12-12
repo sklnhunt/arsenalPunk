@@ -20,6 +20,12 @@ tells the three apart: a tool that ran and found nothing says `nothing found`; a
 tool whose requests failed says how many; and a stage is not reported as done when
 its target stopped answering.
 
+**The project as one page of pictures:**
+[Where arsenal sits in a pentest, what is built, and where it stands](docs/arsenal-overview.html)
+— the phases of a pentest with arsenal's part marked, the pipeline with every
+tool coloured by how far it is proven, and the version timeline. One file, no
+dependencies; open it in any browser.
+
 ## Install (inside WSL, or any Linux)
 
 Unpack the folder and do an **editable install** (keeps the wordlist and config
@@ -347,6 +353,7 @@ pentestArsenal/
 ├── arsenal/        # package: cli, scope, store, runner, pipeline, candidates, parsers, report, integrations, versions, web
 ├── config/         # tools.yaml, profiles.yaml  (edit these)
 ├── tests/          # python3 -m unittest discover -s tests -p 'test_*.py'
+├── docs/           # arsenal-overview.html: the project as one page of pictures
 ├── templates/      # your custom nuclei templates
 ├── README.md       # this: how to install and use it
 ├── STATUS.md       # what works, what was fixed, what is not verified

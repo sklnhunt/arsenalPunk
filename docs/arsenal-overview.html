@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>arsenal — where it sits in a pentest, and where it stands (v1.5.0)</title>
+<style>
+  :root {
+    --ink: #1b2330;
+    --muted: #5a6576;
+    --line: #d8dee7;
+    --paper: #f3f5f8;
+    --card: #ffffff;
+    --accent: #2b56c9;
+    --accent-soft: #e9effd;
+    --accent-line: #a9bdf0;
+    --yours: #edf0f4;
+    --yours-line: #c3ccd8;
+    --ok: #17693f;
+    --ok-bg: #e2f3e8;
+    --ok-line: #a6d8bd;
+    --part: #8a5200;
+    --part-bg: #fff0d4;
+    --part-line: #efcd8f;
+    --off: #4d5868;
+    --off-bg: #e8ecf1;
+    --off-line: #c7d0dc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 15px/1.5 system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  .page { max-width: 1200px; margin: 0 auto; padding: 32px 24px 48px; }
+  code {
+    font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #eef1f5; padding: 1px 5px; border-radius: 4px;
+  }
+  h1 { font-size: 26px; line-height: 1.2; margin: 6px 0 10px; letter-spacing: -0.01em; }
+  h2 { font-size: 19px; margin: 0 0 8px; display: flex; align-items: center; gap: 10px; }
+  h3 { font-size: 15px; margin: 0 0 2px; }
+  p { margin: 6px 0 0; }
+  ul { margin: 6px 0 0; padding-left: 18px; }
+  li { margin: 3px 0; }
+
+  .eyebrow {
+    margin: 0; color: var(--muted); font-size: 12px; letter-spacing: .09em;
+    text-transform: uppercase; font-weight: 600;
+  }
+  .lede { margin: 0; color: var(--muted); max-width: 64ch; }
+  .page-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between;
+    align-items: flex-end; gap: 20px; margin-bottom: 26px;
+  }
+  .facts { display: flex; gap: 8px; flex-wrap: wrap; margin: 0; padding: 0; list-style: none; }
+  .facts li {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 8px 14px; text-align: center; min-width: 86px;
+  }
+  .facts b { display: block; font-size: 20px; line-height: 1.15; }
+  .facts span { color: var(--muted); font-size: 12px; }
+
+  section {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 22px 22px 24px; margin-bottom: 22px;
+  }
+  .num {
+    display: inline-grid; place-items: center; width: 26px; height: 26px; flex: none;
+    border-radius: 50%; background: var(--ink); color: #fff; font-size: 13.5px;
+  }
+  .sub { margin: 0 0 18px 36px; color: var(--muted); }
+
+  /* ---------- 1. the pentest ---------- */
+  .pentest-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+  .c1 { grid-column: 1; } .c2 { grid-column: 2; } .c3 { grid-column: 3; }
+  .c4 { grid-column: 4; } .c5 { grid-column: 5; }
+  .c23 { grid-column: 2 / span 2; } .c45 { grid-column: 4 / span 2; }
+  .c12 { grid-column: 1 / span 2; } .c234 { grid-column: 3 / span 2; } .all { grid-column: 1 / -1; }
+
+  .band {
+    border-radius: 8px; padding: 7px 12px; font-size: 13.5px; font-weight: 600;
+    background: #f4f1e8; border: 1px solid #e2dbc6; color: #4a4026;
+  }
+  .band span { font-weight: 400; color: #6f6549; }
+
+  .chev {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px;
+    min-height: 52px; padding: 8px 22px 8px 28px; font-size: 13.5px; font-weight: 600;
+    line-height: 1.25; align-content: center;
+    clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 50%, calc(100% - 14px) 100%, 0 100%, 14px 50%);
+  }
+  .chev.first { clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 50%, calc(100% - 14px) 100%, 0 100%); }
+  .chev.last { clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%, 14px 50%); }
+  .chev b { font-size: 12px; opacity: .75; }
+  .chev i { font-style: normal; font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; opacity: .8; }
+  .you { background: var(--yours); color: #2a3340; }
+  .arsenal { background: var(--accent); color: #fff; }
+
+  .box {
+    border: 1px solid var(--yours-line); background: var(--card); border-radius: 10px;
+    padding: 12px 14px; font-size: 13.5px;
+  }
+  .box p { color: var(--muted); }
+  .box.arsenal-box { background: var(--accent-soft); border-color: var(--accent-line); }
+  .box.arsenal-box h3 { color: var(--accent); }
+  .box.inputs { border-style: dashed; }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .tags b {
+    font-weight: 600; font-size: 12.5px; padding: 1px 9px; border-radius: 999px;
+    background: #fff; border: 1px solid var(--accent-line); color: var(--accent);
+  }
+
+  .handover {
+    border: 2px dashed var(--accent); border-radius: 10px; padding: 10px 14px;
+    background: #fff; font-size: 13.5px; position: relative;
+  }
+  .handover h3 { color: var(--accent); }
+  .handover ul { list-style: none; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 2px 14px; }
+  .handover li { padding-left: 16px; position: relative; }
+  .handover li::before { content: "→"; position: absolute; left: 0; color: var(--accent); font-weight: 700; }
+
+  /* ---------- 2. the pipeline ---------- */
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 14px 36px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 11px; height: 11px; border-radius: 50%; border: 1px solid; }
+
+  .stages-grid {
+    display: grid; grid-template-columns: 1fr 30px 1fr 30px 1fr 30px 1fr 30px 1fr;
+    gap: 12px 0; align-items: stretch;
+  }
+  .stage {
+    border: 1px solid var(--line); border-top: 4px solid var(--accent); border-radius: 10px;
+    padding: 12px 12px 12px; background: var(--card); display: flex; flex-direction: column;
+  }
+  .step { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+  .stage h3 { font-size: 17px; margin-bottom: 6px; }
+  .q { color: var(--ink); font-weight: 600; font-size: 13px; min-height: 2.9em; }
+  .chips { list-style: none; padding: 0; margin: 10px 0 12px; display: flex; flex-wrap: wrap; gap: 5px; }
+  .chips li {
+    margin: 0; display: inline-flex; align-items: center; gap: 5px; border: 1px solid;
+    border-radius: 999px; padding: 1px 9px 1px 7px; font-size: 12px; white-space: nowrap; cursor: help;
+  }
+  .chips li::before { font-weight: 700; font-size: 11px; width: 12px; text-align: center; }
+  .chips .ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+  .chips .ok::before { content: "✓"; }
+  .chips .part { color: var(--part); background: var(--part-bg); border-color: var(--part-line); }
+  .chips .part::before { content: "~"; }
+  .chips .off { color: var(--off); background: var(--off-bg); border-color: var(--off-line); }
+  .chips .off::before { content: "–"; }
+  .chips .own {
+    color: var(--accent); background: #fff; border: 1px dashed var(--accent); font-weight: 600;
+  }
+  .chips .own::before { content: "◆"; font-size: 8px; }
+  .gives { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
+  .gives b { color: var(--ink); font-weight: 600; }
+  .arrow { display: grid; place-items: center; color: #9aa6b6; font-size: 20px; user-select: none; }
+
+  .store {
+    grid-column: 1 / -1; margin-top: 2px; border-radius: 10px; padding: 10px 14px;
+    background: var(--accent-soft); border: 1px solid var(--accent-line); font-size: 13.5px;
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 18px;
+  }
+  .store b { color: var(--accent); }
+  .after { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+  .after div { border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; font-size: 12.5px; background: #fbfcfd; }
+  .after b { display: block; font-size: 13.5px; }
+  .after .gated { border-style: dashed; color: var(--muted); }
+
+  .rails {
+    margin-top: 16px; border: 2px solid var(--ink); border-radius: 12px; padding: 12px 16px 14px;
+  }
+  .rails h3 { margin-bottom: 8px; }
+  .rails ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px 18px; }
+  .rails li { margin: 0; font-size: 13px; padding-left: 20px; position: relative; }
+  .rails li::before { content: "■"; position: absolute; left: 0; top: 1px; font-size: 10px; color: var(--accent); }
+
+  /* ---------- 3. where it stands ---------- */
+  .meter { display: flex; margin: 4px 0 20px 36px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); }
+  .meter div { padding: 10px 14px; font-size: 13px; line-height: 1.3; }
+  .meter b { display: block; font-size: 20px; }
+  .meter .ok { background: var(--ok-bg); color: var(--ok); flex: 23; }
+  .meter .part { background: var(--part-bg); color: var(--part); flex: 6; }
+  .meter .off { background: var(--off-bg); color: var(--off); flex: 2; }
+  .meter-note { margin: -14px 0 20px 36px; color: var(--muted); font-size: 12.5px; }
+
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-left: 36px; }
+  .col { border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px 12px; font-size: 13.5px; }
+  .col.proven { border-left: 4px solid var(--ok); }
+  .col.open { border-left: 4px solid #c98a1e; }
+  .col li { margin: 5px 0; }
+  .col .who { display: block; color: var(--muted); font-size: 12.5px; }
+
+  .timeline {
+    list-style: none; padding: 0; margin: 26px 0 0 36px; display: flex; position: relative;
+  }
+  .timeline::before {
+    content: ""; position: absolute; left: 0; right: 0; top: 7px; height: 2px; background: var(--line);
+  }
+  .timeline li { flex: 1; margin: 0; padding: 22px 12px 0 0; position: relative; font-size: 12.5px; }
+  .timeline li::before {
+    content: ""; position: absolute; top: 1px; left: 0; width: 12px; height: 12px; border-radius: 50%;
+    background: var(--ink); border: 2px solid var(--card); box-shadow: 0 0 0 2px var(--ink);
+  }
+  .timeline b { display: block; font-size: 14px; }
+  .timeline span { color: var(--muted); display: block; line-height: 1.35; }
+  .timeline .now::before { background: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+  .timeline .now b { color: var(--accent); }
+  .timeline .now em {
+    font-style: normal; display: inline-block; margin-top: 3px; font-size: 10.5px; font-weight: 700;
+    letter-spacing: .07em; text-transform: uppercase; color: #fff; background: var(--accent);
+    border-radius: 999px; padding: 1px 8px;
+  }
+  .timeline .plan::before { background: var(--card); box-shadow: 0 0 0 2px #a9b3c1; }
+  .timeline .plan b { color: var(--muted); }
+
+  footer { color: var(--muted); font-size: 12.5px; margin-left: 2px; }
+
+  @media (max-width: 980px) {
+    .sub, .legend, .meter, .meter-note, .cols, .timeline { margin-left: 0; }
+    .pentest-grid, .stages-grid { grid-template-columns: 1fr; }
+    .pentest-grid > *, .stages-grid > * { grid-column: 1 !important; }
+    .chev { clip-path: polygon(0 0, 100% 0, 100% calc(100% - 12px), 50% 100%, 0 calc(100% - 12px)); padding-left: 14px; }
+    .chev.first, .chev.last { clip-path: inherit; }
+    .arrow { transform: rotate(90deg); height: 26px; }
+    .q { min-height: 0; }
+    .after, .rails ul, .cols { grid-template-columns: 1fr; }
+    .timeline { flex-direction: column; gap: 14px; }
+    .timeline::before { left: 6px; right: auto; top: 0; bottom: 0; width: 2px; height: auto; }
+    .timeline li { padding: 0 0 0 28px; }
+  }
+  @media print {
+    @page { size: A4 landscape; margin: 10mm; }
+    body { background: #fff; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    section { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+
+<header class="page-head">
+  <div>
+    <p class="eyebrow">Pentest Arsenal · the orchestrator</p>
+    <h1>Where arsenal sits in a pentest, what is built, and where it stands</h1>
+    <p class="lede">Three pictures of arsenal as of v1.5.0. Everything stated here comes from
+      <code>STATUS.md</code>, which stays the source of truth.</p>
+  </div>
+  <ul class="facts">
+    <li><b>5</b><span>stages</span></li>
+    <li><b>30</b><span>tools</span></li>
+    <li><b>2</b><span>real targets</span></li>
+    <li><b>261</b><span>tests</span></li>
+    <li><b>v1.5.0</b><span>current</span></li>
+  </ul>
+</header>
+
+<!-- ======================================================= 1 -->
+<section>
+  <h2><span class="num">1</span> The pentest, and the part arsenal does</h2>
+  <p class="sub">In order: the phases of a web-application pentest. Blue is arsenal's; grey is yours.</p>
+
+  <div class="pentest-grid">
+    <div class="band all">Methodology checklist <span>— the plan behind every phase</span></div>
+
+    <div class="chev you first c1"><b>1</b> Pre-engagement<i>you</i></div>
+    <div class="chev arsenal c2"><b>2</b> Recon &amp; enumeration<i>arsenal</i></div>
+    <div class="chev arsenal c3"><b>3</b> Discovery &amp; light scanning<i>arsenal</i></div>
+    <div class="chev you c4"><b>4</b> Manual testing &amp; exploitation<i>you</i></div>
+    <div class="chev you last c5"><b>5</b> Reporting &amp; tracking<i>you</i></div>
+
+    <div class="box c1">
+      <h3>Scope, rules of engagement</h3>
+      <p>Authorisation; what is in and what is out. Written down as <code>scope.yaml</code>:
+        domains, CIDRs, ports and a <code>rate_limit</code>. Nothing runs outside it.</p>
+    </div>
+    <div class="box arsenal-box c23">
+      <h3>Reconnaissance, enumeration, light scanning</h3>
+      <p>Five stages and 30 tools behind one scope check. arsenal maps what exists, reads what
+        the application exposes, and looks for what is hidden — then stops.</p>
+      <p class="tags"><b>passive</b><b>active</b><b>crawl</b><b>discover</b><b>scan</b></p>
+    </div>
+    <div class="box c4">
+      <h3>Burp, browser, judgement</h3>
+      <p>Manual testing and exploitation. sqlmap, ghauri and the rest stay in your hands:
+        arsenal never exploits.</p>
+    </div>
+    <div class="box c5">
+      <h3>Findings, severity, evidence</h3>
+      <p>Tracked in the Excel workbook.</p>
+    </div>
+
+    <div class="box inputs c12">
+      <h3>What goes in</h3>
+      <p><code>scope.yaml</code>, 30 tools and three wordlists. <code>arsenal doctor</code> checks the
+        tools and their versions before anything runs.</p>
+    </div>
+
+    <div class="handover c234">
+      <h3>The hand-over: what you pick up</h3>
+      <ul>
+        <li>Candidate lists, by bug class</li>
+        <li>The recon report</li>
+        <li>Burp's site map, filled</li>
+        <li>Every asset, with the tool that found it</li>
+      </ul>
+    </div>
+
+    <div class="band c45">Excel tracker, 221 test cases <span>— <code>arsenal sync</code> marks Recon rows
+      In Progress with evidence paths; Pass/Fail stays yours</span></div>
+  </div>
+</section>
+
+<!-- ======================================================= 2 -->
+<section>
+  <h2><span class="num">2</span> What is built: the pipeline</h2>
+  <p class="sub">Each stage answers one question. Every tool is coloured by how far it is proven.</p>
+  <div class="legend">
+    <span><i class="swatch" style="background:var(--ok-bg);border-color:var(--ok)"></i> ran on a real target, output checked</span>
+    <span><i class="swatch" style="background:var(--part-bg);border-color:var(--part)"></i> runs, not yet proven on real data</span>
+    <span><i class="swatch" style="background:var(--off-bg);border-color:var(--off)"></i> not in use</span>
+    <span><i class="swatch" style="background:#fff;border-color:var(--accent)"></i> built into arsenal</span>
+  </div>
+
+  <div class="stages-grid">
+    <article class="stage c1">
+      <span class="step">stage 1</span><h3>passive</h3>
+      <p class="q">What exists, without touching the target?</p>
+      <ul class="chips">
+        <li class="ok">asnmap</li><li class="ok">subfinder</li><li class="ok">theHarvester</li>
+        <li class="ok">amass</li><li class="part" title="Ran on testasp.vulnweb.com. Nothing to take over yet, so no real finding has gone through its parser.">dnsreaper</li>
+        <li class="ok">gau</li><li class="ok">waymore</li><li class="ok">urlfinder</li>
+        <li class="part" title="Never run on a real engagement: no GitHub organisation was in scope.">trufflehog</li>
+      </ul>
+      <p class="gives"><b>Gives</b> names, addresses, ASN ranges, archived URLs. The sources run side by side.</p>
+    </article>
+    <div class="arrow c2" aria-hidden="true">→</div>
+
+    <article class="stage c3">
+      <span class="step">stage 2</span><h3>active</h3>
+      <p class="q">What resolves, what is open, what speaks HTTP?</p>
+      <ul class="chips">
+        <li class="ok">alterx</li><li class="ok">puredns</li><li class="ok">dnsx</li>
+        <li class="ok">naabu</li><li class="ok">nmap</li><li class="ok">httpx</li>
+      </ul>
+      <p class="gives"><b>Gives</b> open ports, services, live hosts. Stops with the reason when no name resolves.</p>
+    </article>
+    <div class="arrow c4" aria-hidden="true">→</div>
+
+    <article class="stage c5">
+      <span class="step">stage 3</span><h3>crawl</h3>
+      <p class="q">What does the application link to and call?</p>
+      <ul class="chips">
+        <li class="ok">katana</li><li class="ok">jsluice</li><li class="ok">jsluice-strings</li>
+        <li class="ok">jsluice-methods</li>
+        <li class="part" title="Ran on Juice Shop's seven scripts. No secret found, so no real finding has gone through its parser.">jsluice-secrets</li>
+        <li class="off" title="Disabled: adds nothing over jsluice on a single-page app.">xnLinkFinder</li>
+      </ul>
+      <p class="gives"><b>Gives</b> URLs, endpoints, and the HTTP method each is called with. Scripts are read from a copy.</p>
+    </article>
+    <div class="arrow c6" aria-hidden="true">→</div>
+
+    <article class="stage c7">
+      <span class="step">stage 4</span><h3>discover</h3>
+      <p class="q">What is hidden in paths and parameters?</p>
+      <ul class="chips">
+        <li class="ok">ffuf</li>
+        <li class="part" title="Its output was parsed from a real run, but it has never finished a run at its profile's depth.">feroxbuster</li>
+        <li class="ok">arjun</li>
+        <li class="own" title="arsenal's own step: asks known paths for a directory listing and records what it links to. Downloads nothing.">listing</li>
+        <li class="ok">wafw00f</li>
+        <li class="part" title="Has only run on plain-HTTP targets: its parser has never seen TLS output.">tlsx</li>
+        <li class="part" title="Never run on real data.">graphw00f</li>
+        <li class="off" title="Not installed.">wpscan</li>
+      </ul>
+      <p class="gives"><b>Gives</b> hidden paths, parameters, directory listings, WAF, TLS.</p>
+    </article>
+    <div class="arrow c8" aria-hidden="true">→</div>
+
+    <article class="stage c9">
+      <span class="step">stage 5</span><h3>scan</h3>
+      <p class="q">What is already known to be wrong?</p>
+      <ul class="chips"><li class="ok">nuclei</li><li class="ok">dalfox</li></ul>
+      <p class="gives"><b>Gives</b> findings by severity, technologies, missing headers, reflected XSS.
+        Failed requests are counted.</p>
+    </article>
+
+    <div class="store">
+      <b>Everything lands in one store</b>
+      <span><code>assets.db</code>: each asset tagged with the tool that found it</span>
+      <span>scope-checked on the way in; what is dropped goes to <code>out_of_scope.log</code></span>
+      <span>every command in <code>activity.log</code></span>
+    </div>
+
+    <div class="after">
+      <div><b>Candidate lists</b>by bug class: parameters, SQLi, XSS, SSTi, IDOR, inclusion, upload, admin</div>
+      <div><b>Report</b>the report, as Markdown and HTML</div>
+      <div><b>Burp feed</b>the application's own endpoints, one GET each</div>
+      <div><b>Tracker sync</b>Recon rows In Progress, with evidence paths</div>
+      <div class="gated"><b>AI triage</b>only when the client approves (<code>ai.allowed</code>); off by default</div>
+    </div>
+  </div>
+
+  <div class="rails">
+    <h3>What holds for every stage</h3>
+    <ul>
+      <li><b>Scope first.</b> Every host, IP and URL is checked before a tool touches it; exclusions win.</li>
+      <li><b>Never auto-exploits.</b> Recon through light scanning, then a to-do list.</li>
+      <li><b><code>rate_limit</code> is a hard ceiling</b> for every tool that sends traffic.</li>
+      <li><b>A target that stops answering is left alone.</b> The stage stops; nothing more is sent.</li>
+      <li><b>Secrets never enter the store.</b> Only the kind of secret and where it lives.</li>
+      <li><b>A "nothing" says why.</b> Nothing found, failed requests, or could not ask are three different reports.</li>
+      <li><b>Tool versions are checked</b> before a run, against the versions they were validated with.</li>
+      <li><b>One tool at a time</b> with <code>--tool</code>, without re-running its stage.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ======================================================= 3 -->
+<section>
+  <h2><span class="num">3</span> Where it stands</h2>
+  <p class="sub">The pipeline has 31 steps: 30 tools and one built-in. This is how far each is proven.</p>
+
+  <div class="meter">
+    <div class="ok"><b>23</b>ran on a real target</div>
+    <div class="part"><b>6</b>not yet proven on real data</div>
+    <div class="off"><b>2</b>not in use</div>
+  </div>
+  <p class="meter-note">Both targets were run with the <code>quick</code> profile:
+    testasp.vulnweb.com, a classic multi-page site, and OWASP Juice Shop, a single-page app on an IP address and port.</p>
+
+  <div class="cols">
+    <div class="col proven">
+      <h3>What it found on the two real targets</h3>
+      <ul>
+        <li><b>26 API endpoints with their HTTP methods</b> on Juice Shop, read from its scripts
+          <span class="who">e.g. <code>POST /rest/2fa/setup</code>, <code>PUT /rest/continue-code/apply/</code></span></li>
+        <li><b>13 nuclei findings</b> on Juice Shop, where the old automatic mode found none
+          <span class="who">Prometheus metrics exposed (medium), eight missing security headers, a public Swagger API, three technologies</span></li>
+        <li><b>Two directory listings</b> on Juice Shop
+          <span class="who"><code>/ftp</code> and <code>/ftp/quarantine</code>: backup files, a password database, malware samples</span></li>
+        <li><b>27 parameters</b> found by arjun on Juice Shop, among them a hidden one on a password-change form</li>
+        <li><b>An inclusion lead</b> on testasp: a parameter whose value is a path on the server
+          <span class="who"><code>Templatize.asp?item=</code>; 9 parameterised endpoints in the candidate lists</span></li>
+      </ul>
+    </div>
+    <div class="col open">
+      <h3>What is not verified yet</h3>
+      <ul>
+        <li><b>dnsReaper, jsluice-secrets</b> ran, but nothing they look for has gone through them.</li>
+        <li><b>trufflehog</b> never ran: no GitHub organisation was in scope.</li>
+        <li><b>feroxbuster</b> never finished a run at its profile's depth.</li>
+        <li><b>tlsx</b> only ever ran against plain-HTTP targets.</li>
+        <li><b>graphw00f</b> never ran on real data; <b>wpscan</b> is not installed.</li>
+        <li><b><code>standard</code>, <code>deep</code> and <code>stealth</code></b> have never run on a target.</li>
+        <li><b><code>arsenal burp</code> from WSL</b>: Burp's listener must be bound to more than loopback.</li>
+        <li><b><code>arsenal triage</code> with AI enabled</b>: a decision per engagement, never switched on unasked.</li>
+        <li><b>Not a test for</b> SQL injection, SSRF or access control. Those stay manual, by design.</li>
+      </ul>
+    </div>
+  </div>
+
+  <ol class="timeline">
+    <li><b>v1.1.0</b><span>as shipped</span></li>
+    <li><b>v1.2.0</b><span>scope hardening</span></li>
+    <li><b>v1.3.0</b><span>first run end to end on a real target</span></li>
+    <li><b>v1.4.0</b><span>second kind of target: a single-page app</span></li>
+    <li class="now"><b>v1.5.0</b><span>what a tool says about a target<br><em>you are here</em></span></li>
+    <li class="plan"><b>v1.6</b><span>external intelligence: Shodan, Censys, GitHub code search</span></li>
+    <li class="plan"><b>v1.7</b><span>watch mode: re-runs, diffs, alerts</span></li>
+    <li class="plan"><b>v2.0</b><span>AI layer, human in the loop</span></li>
+  </ol>
+</section>
+
+<footer>
+  Stated on 12 Dec 2026, from <code>STATUS.md</code> (sections 5 and 7), <code>ROADMAP.md</code> and
+  <code>config/tools.yaml</code>. Hover a tool for why it has its colour.
+</footer>
+
+</main>
+</body>
+</html>
