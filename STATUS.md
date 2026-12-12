@@ -1,6 +1,6 @@
 # Pentest Arsenal — Status & Plan
 
-_As of 11 Dec 2026 · Krunal Savaliya_
+_As of 12 Dec 2026 · Krunal Savaliya_
 
 **This file (`~/pentestArsenal/STATUS.md`, inside the git repo) is the source of truth.**
 All arsenal work happens in WSL. The Desktop folder only holds the Excel tracker, which
@@ -230,9 +230,16 @@ store under four threads, and the version check against made-up binaries and pac
     the gateway address (not to loopback, and it need not be all interfaces), allow it through
     the Windows firewall, and run `arsenal burp <name> --proxy http://172.24.64.1:8080`. When
     nothing gets through, `arsenal burp` reads the gateway from the routing table and says this.
-  - What was verified instead: the 80 URLs `arsenal burp juice --list` names were sent from the
-    Windows side through Burp, with arsenal's header and rate — all 80 answered (section 5.3). The
-    hop from WSL to Burp is the part nobody has seen work.
+  - On 11 Dec what was verified instead: the 80 URLs `arsenal burp juice --list` names were sent
+    from the Windows side through Burp, with arsenal's header and rate — all 80 answered
+    (section 5.3).
+  - On 12 Dec, with Burp and Juice Shop started again by Krunal, the listener was still on
+    `127.0.0.1:8080`, and from WSL nothing reached it. So arsenal's own feed code was run on
+    Windows instead — its `py` 3.12.7, the four libraries in a folder of their own, the repo read
+    over `\\wsl.localhost`, a copy of the engagement — against the loopback listener:
+    `burp: fed 80 urls through http://127.0.0.1:8080 (0 failed)`. Nothing of it was left on
+    Windows. The feed itself is verified against a real Burp; the hop from WSL is the part nobody
+    has seen work, and it depends on one thing: where the listener is bound.
 - **httpx is v1.13.0** (updated 5 Dec). Its command in `tools.yaml` is valid for it and its output
   parses (title, status, content length). No other tool version changed.
 
@@ -439,7 +446,7 @@ is its configuration file. Two of these endpoints exist only as strings in the b
 parameters of `api/Challenges` and the hidden `new` only in what the API accepts: no crawl
 would have shown them.
 
-### 5.3 The v1.5 runs (11 Dec 2026)
+### 5.3 The v1.5 runs (11–12 Dec 2026)
 
 Everything below ran with the code tagged v1.5.0, at each engagement's rate limit. The two
 engagements were backed up first (section 2).
@@ -485,6 +492,12 @@ a time, with arsenal's `User-Agent` and at 30 a second: **all 80 answered** — 
 502 or 504. They are in Burp's site map under `http://172.24.77.67:3000`. From WSL, `arsenal burp`
 stops after three and says what to change.
 
+**12 Dec: Burp and Juice Shop started again, the listener still on loopback.** arsenal's own feed
+code was then run on Windows — against that listener, and on a copy of the engagement (section 3):
+`burp: fed 80 urls through http://127.0.0.1:8080 (0 failed)`, in 9 s, the same 80 URLs it lists in
+WSL. The feed itself is verified against a real Burp. From WSL it still stops after three: the
+listener has to be bound to more than loopback for that hop to exist.
+
 ---
 
 ## 6. Current progress
@@ -500,8 +513,10 @@ stops after three and says what to change.
   `info` findings kept; `--tool`; a clean Burp feed; API endpoints with their methods; a gentler
   default (the alive check, and a rate ceiling every tool respects); a parallel passive stage
   with time caps; dnsReaper, `jsluice secrets`, theHarvester
-- [x] `arsenal burp` against a real Burp — **from the Windows side**: 80 of its 80 URLs went
-  through. **Not from WSL**, where a loopback listener is behind the Windows firewall
+- [x] `arsenal burp` against a real Burp — **the feed code itself**, run on Windows against the
+  loopback listener on 12 Dec: 80 of 80 URLs fed, 0 failed
+- [ ] `arsenal burp` **from WSL**: needs Burp's listener bound to the Windows host's address on
+  the WSL network, and let through the firewall (section 3)
 - [ ] `arsenal triage` with `ai.allowed: true` (a decision per engagement)
 - [ ] A complete feroxbuster run at depth 1 on a target
 - [ ] `standard`, `deep` and `stealth` on a target
@@ -533,8 +548,10 @@ Read this before trusting a "0 findings" or an empty list.
   Juice Shop run was cut short by the restart; the parser was verified on the testasp file).
   dnsReaper has run only on names with nothing to take over; the shape of a finding comes from an
   unclaimed address made up for the purpose.
-- **`arsenal burp` has not reached a real Burp from WSL.** Its URLs went through Burp from the
-  Windows side (80 of 80, section 5.3). `arsenal triage` has only been seen refusing.
+- **`arsenal burp` has not reached a real Burp from WSL.** The feed code has run against a real
+  Burp — from Windows, on a copy of the engagement: 80 of 80 fed, 0 failed (section 5.3). From
+  WSL it depends on Burp's listener being bound to more than loopback. `arsenal triage` has only
+  been seen refusing.
 - **A lab application restarted under content discovery** at up to 100 req/s with 40 parallel
   connections (section 5.2). The cause was not visible from WSL. The fuzzers now stop when the
   target stops answering; on a target that matters, start from a lower `rate_limit`.

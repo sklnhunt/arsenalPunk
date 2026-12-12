@@ -1,6 +1,6 @@
 # arsenal — roadmap
 
-_As of 11 Dec 2026 · v1.5.0_
+_As of 12 Dec 2026 · v1.5.0_
 
 Where the project is going, and why. What works today and what is not verified is
 in [STATUS.md](STATUS.md); how to install and use it is in [README.md](README.md).
@@ -24,7 +24,7 @@ ask*, and *the target stopped answering*.
 | crawl | Headless browser crawl, then four passes over a copy of every script: URLs, bare API paths, the method a script calls a path with, secrets | No request bodies, headers or authentication. An endpoint whose path holds an expression in the middle is dropped. |
 | discover | Content discovery, parameter discovery on the endpoints already known, a directory-listing check, WAF detection, TLS audit | feroxbuster has not completed a run at its current depth. The TLS parser has never seen real output. |
 | scan | nuclei with a template set per profile — 13 findings on Juice Shop, where automatic mode found none — and dalfox on every parameterised endpoint. Failed requests are counted and reported | No SQL-injection, SSRF or access-control testing: those stay manual, by design. The `standard` and `deep` template sets have never run on a target. |
-| after | Candidate lists by bug class, a report, Excel tracker sync, a Burp feed of the application's own URLs | `arsenal burp` has not reached a real Burp from WSL: a listener on Windows' loopback is behind the Windows firewall, as seen from WSL |
+| after | Candidate lists by bug class, a report, Excel tracker sync, a Burp feed of the application's own URLs — verified against a real Burp | `arsenal burp` cannot reach a Burp that listens on Windows' loopback, as seen from WSL: the listener has to be bound to more than loopback |
 
 ## What does not change
 
@@ -100,9 +100,9 @@ the detail.
   `stealth` never have, nor have the `standard` and `deep` nuclei sets.
 - feroxbuster at its current depth; the tlsx parser (tlsx has only run on
   plain-HTTP targets); trufflehog, graphw00f and wpscan on real data.
-- `arsenal burp` from WSL to a real Burp. The URLs it sends were fed to Burp from
-  the Windows side (80 of 80 went through); the hop from WSL was stopped by the
-  Windows firewall.
+- `arsenal burp` from WSL to a real Burp. The feed code itself was run against a
+  real Burp on the Windows side (80 of 80 fed, 0 failed); the hop from WSL needs
+  Burp's listener bound to more than loopback.
 - `arsenal triage` with `ai.allowed: true`.
 - A target that is not a lab restarted under content discovery once (5 Dec). The
   fuzzers now stop when the target stops answering; nothing else changed.
