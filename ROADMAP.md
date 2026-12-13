@@ -1,16 +1,24 @@
 # arsenal — roadmap
 
-_As of 12 Dec 2026 · v1.5.0_
+_As of 13 Dec 2026 · v1.5.1_
 
 Where the project is going, and why. What works today and what is not verified is
 in [STATUS.md](STATUS.md); how to install and use it is in [README.md](README.md).
 
 ## Where it is
 
-v1.5.0. The five stages have run end to end on two different kinds of real target —
+v1.5.1. The five stages have run end to end on two different kinds of real target —
 a classic multi-page site (testasp.vulnweb.com) and a single-page app on an IP
-address and port (OWASP Juice Shop) — and 261 tests hold the behaviour those runs
+address and port (OWASP Juice Shop) — and 297 tests hold the behaviour those runs
 exposed.
+
+On 13 Dec the other three profiles, `standard`, `deep` and `stealth`, ran for the first
+time, on five hosts of a production domain behind a CDN. Each ran from end to end, and
+together they showed what a lab cannot: a hole in the scope guard, a secret standing in a
+report, a tool refused by the CDN and reported as having found nothing. The
+scope-and-safety half is fixed in v1.5.1 (STATUS.md section 4.5), which has run through
+every stage on a lab built for it, and not yet on a real site. The rest is open, in
+STATUS.md section 7.1, and it comes before anything below.
 
 v1.5 closed the gaps those runs had left. It is the first version that reads what a
 tool says about a target instead of only what it found: the version it is, how many
@@ -20,17 +28,22 @@ ask*, and *the target stopped answering*.
 | Stage | What it does today | What is missing |
 | --- | --- | --- |
 | passive | Names and addresses from public sources (subfinder, theHarvester, amass, side by side), ASN ranges, subdomain takeovers (dnsReaper), archived URLs, secrets in a GitHub org | Nothing for a private address. No search-engine or GitHub code dorking, no Shodan or Censys. The passive sources need API keys for real volume. dnsReaper has only run on names with nothing to take over. |
-| active | Name permutation and resolution, port scan, service detection, web probe — for a name, or for an address with named ports. Stops with the reason when no name in scope resolves | The top 1,000 ports unless `ports:` names others |
-| crawl | Headless browser crawl, then four passes over a copy of every script: URLs, bare API paths, the method a script calls a path with, secrets | No request bodies, headers or authentication. An endpoint whose path holds an expression in the middle is dropped. |
-| discover | Content discovery, parameter discovery on the endpoints already known, a directory-listing check, WAF detection, TLS audit | feroxbuster has not completed a run at its current depth. The TLS parser has never seen real output. |
-| scan | nuclei with a template set per profile — 13 findings on Juice Shop, where automatic mode found none — and dalfox on every parameterised endpoint. Failed requests are counted and reported | No SQL-injection, SSRF or access-control testing: those stay manual, by design. The `standard` and `deep` template sets have never run on a target. |
+| active | Name permutation and resolution, port scan, service detection, web probe — for a name, or for an address with named ports. Stops with the reason when no name in scope resolves. A redirect is recorded and followed inside the scope, and where it leads becomes a live host of its own | The top 1,000 ports unless `ports:` names others. A name on a CDN is port-scanned although the address is the CDN's (13 Dec) |
+| crawl | Headless browser crawl, kept to the hosts it is given, then four passes over a copy of every script: URLs, bare API paths, the method a script calls a path with, secrets | The headless browser loads whatever a page references, on any host, and follows a page's redirects — as a visitor's browser does. No request bodies, headers or authentication. An endpoint whose path holds an expression in the middle is dropped. |
+| discover | Content discovery, parameter discovery on the endpoints already known, a directory-listing check, WAF detection, TLS audit | feroxbuster has completed runs at depth 2 and 4, never one that recursed. A CDN can refuse a tool and arsenal reports "0 paths found" (13 Dec) |
+| scan | nuclei with a template set per profile — 13 findings on Juice Shop, where automatic mode found none — and dalfox on every parameterised endpoint. Failed requests are counted and reported. A template that would ask another host is not run; a finding outside the scope is dropped; what a finding extracts is stored by name | No SQL-injection, SSRF or access-control testing: those stay manual, by design. The `standard` and `deep` template sets have each run once (13 Dec). A template that assembles another host at run time is not seen |
 | after | Candidate lists by bug class, a report, Excel tracker sync, a Burp feed of the application's own URLs — verified against a real Burp | `arsenal burp` cannot reach a Burp that listens on Windows' loopback, as seen from WSL: the listener has to be bound to more than loopback |
 
 ## What does not change
 
 - **Scope first.** Every host, IP and URL is checked against the engagement's
-  `scope.yaml` before a tool touches it, and exclusions win. A tool result that
-  arsenal cannot scope is not used.
+  `scope.yaml` before a tool touches it, and again whenever a later stage builds a
+  list from what is stored; exclusions win. A tool result that arsenal cannot scope
+  is not used, and what a tool does on its own is held as far as its own files
+  allow: a nuclei template that asks another host is not run, the crawler stays on
+  the hosts it is given, and a redirect is followed only inside the scope. Two holes
+  in that were found on 13 Dec and are closed in v1.5.1 (STATUS.md 4.5). What the
+  headless browser loads is not held (STATUS.md 7).
 - **It never auto-exploits.** It does recon through light scanning and hands over a
   prioritised to-do list. Exploitation stays with the tester.
 - **Validated on real output.** A command template or a parser counts as working
@@ -71,10 +84,19 @@ is added next.
   and none of it is read.
 - **A Burp listener WSL can reach.** `arsenal doctor` could say whether the Windows
   host's address and port answer from here, so it is known before a feed, not after.
-- **Run `standard`, `deep` and `stealth` on a target**, and the `standard` and
-  `deep` nuclei sets: they exist, their commands are checked by tests, and none has
-  ever run.
-- tlsx on a target with TLS; dnsReaper on a name with something to take over.
+- **v1.5.1 on a real site.** The scope-and-safety changes (STATUS.md 4.5) have run
+  through every stage on a lab built for them (STATUS.md 5.5). The first run on a
+  real site is to be looked at, the redirect following first.
+- **The headless crawl held inside the scope.** arsenal gives the browser the live
+  hosts only, but the browser then loads what a page references, on any host, and
+  follows a page's redirects; katana has no option against it in headless mode
+  (STATUS.md 7). A filtering proxy in front of the browser would hold it — and would
+  also stop the third-party scripts and embeds an in-scope page carries, which
+  changes what the crawl sees. Whether that is wanted is the decision to make first.
+- **What the 13 Dec runs found open** (STATUS.md 7.1): a tool refused by a CDN and
+  reported as having found nothing comes first among it.
+- tlsx's pin, now that its parser has read real TLS output (13 Dec); dnsReaper on a name
+  with something to take over.
 
 ### v1.7 — bug-bounty operating model
 - `arsenal watch`: scheduled re-runs, a diff against the store (`first_seen` is
@@ -96,10 +118,18 @@ is added next.
 Read this before trusting a "0 findings" or an empty list. STATUS.md section 7 has
 the detail.
 
-- Only the `quick` profile has ever run on a target. `standard`, `deep` and
-  `stealth` never have, nor have the `standard` and `deep` nuclei sets.
-- feroxbuster at its current depth; the tlsx parser (tlsx has only run on
-  plain-HTTP targets); trufflehog, graphw00f and wpscan on real data.
+- Each profile has run once. `quick` on two lab targets; `standard`, `deep` and `stealth`
+  once each, on five hosts of one CDN-fronted domain (13 Dec). `deep` ran on one host: no
+  parameterised endpoint for dalfox, nothing found for its fuzzers to recurse into.
+  Nothing is known about how they behave on a target with a login, an API or parameters.
+- v1.5.1 (STATUS.md 4.5) on a real site: tests, and one run of every stage on a lab
+  built for it (STATUS.md 5.5), hold it so far.
+- The headless crawl in what the browser loads: it is not held to the scope there
+  (STATUS.md 7).
+- What the 13 Dec runs found open (STATUS.md 7.1): a tool refused by a CDN and
+  reported as having found nothing, naabu behind a CDN, the time and volume of an
+  archive, and the rest.
+- feroxbuster with recursion; trufflehog, graphw00f and wpscan on real data.
 - `arsenal burp` from WSL to a real Burp. The feed code itself was run against a
   real Burp on the Windows side (80 of 80 fed, 0 failed); the hop from WSL needs
   Burp's listener bound to more than loopback.

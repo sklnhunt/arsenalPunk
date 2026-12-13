@@ -184,6 +184,17 @@ class _Engagement(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             return f"http://127.0.0.1:{s.getsockname()[1]}"
 
+    @staticmethod
+    def _render_only(eng):
+        """A runner that only renders commands, on an engagement that is *not* a dry
+        run: the stage writes to the store as it would for real — marks itself,
+        files what its tools wrote — and no tool is started. Since 13 Dec a dry run
+        writes nothing, so it can no longer stand in for this."""
+        def run(tool, template, subs, timeout=1800):
+            return {"tool": tool, "cmd": template.format(**subs), "rc": 0, "secs": 0}
+        eng.runner.run = run
+        return eng
+
 
 class TestAddressScopeStages(_Engagement):
     """An engagement scoped to an address (a lab app on 172.24.77.67:3000), run
@@ -264,6 +275,20 @@ class TestAddressScopeStages(_Engagement):
             self.assertIn(str(eng.dir / "recon/js/_manifest.tsv"), runs[tool], tool)
         # disabled in tools.yaml with the reason, which the run shows
         self.assertTrue(any(line.startswith("xnLinkFinder: skipped (") for line in log), log)
+
+    def test_the_crawler_is_kept_to_the_hosts_it_is_given(self):
+        # katana's own scope is the root domain of each seed, and it navigates to what
+        # it finds there. 13 Dec: an engagement narrowed to five hosts of a domain, and
+        # its crawl reported 2,170 addresses — 505 on the five, 1,538 on 26 other hosts
+        # of the domain. So it is told to stay on each seed's own name, and to follow
+        # no redirect (which holds in plain mode; the headless browser follows one
+        # whatever the option says).
+        eng = self._eng("domain: target.com\n")
+        eng.store.add("live", "http://target.com", "httpx")
+        pipeline.crawl(eng, [].append)
+        cmd = dict(self._runs(eng))["katana"]
+        self.assertRegex(cmd, r"\s-fs fqdn\s")
+        self.assertRegex(cmd, r"\s-dr\s")
 
     def test_crawl_says_so_when_there_are_no_scripts(self):
         eng = self._eng("domain: target.com\n")
@@ -487,6 +512,67 @@ class TestScripts(_Engagement):
 SCRIPT = (b'fetch("/api/v2/items?limit=10");\n'
           b'this.http.post(this.hostServer + "/api/v2/orders", {a: 1});\n'
           b'const apiKey = "AKIAIOSFODNN7EXAMPLE"; var x = "https://cdn.other.com/app.min.js";\n')
+
+
+class TestScopeWhereListsAreBuilt(_Engagement):
+    """The store is checked when something enters it, and again wherever a stage
+    builds a list from it. On 13 Dec an engagement narrowed to one host still asked
+    for 171 script addresses of four others, from what its store held from before."""
+
+    SCOPE = ("# narrowed after the passive stage: the store still holds the four others\n"
+             "domain: honda.test\nin_scope:\n  domains: [one.honda.test]\n")
+
+    def _narrowed(self, **kw):
+        eng = self._eng(self.SCOPE, **kw)
+        eng.store.add("live", "http://one.honda.test", "httpx")
+        eng.store.add("live", "http://four.honda.test", "httpx")
+        eng.store.add("url", "http://one.honda.test/app.js", "katana")
+        eng.store.add("url", "http://four.honda.test/old.js", "waymore")
+        eng.store.add("url", "http://four.honda.com/x.js", "waymore")
+        eng.store.add("url", "http://four.honda.test/search?q=1", "waymore")
+        return eng
+
+    def test_the_crawl_lists_only_the_scripts_the_scope_allows(self):
+        eng = self._narrowed(dry=True)
+        log = []
+        self.assertIsNone(pipeline.crawl(eng, log.append))
+        self.assertIn("left alone: 1 live host(s) outside the scope: http://four.honda.test", log)
+        # four addresses of the store: one live host and three URLs
+        self.assertIn("js analysis: 4 address(es) outside the scope are left out", log)
+        self.assertIn("scripts: (dry-run) would fetch 1 script file(s); 0 already on disk", log)
+
+    def test_nothing_is_downloaded_from_outside_the_scope(self):
+        eng = self._narrowed()
+        with _server(TestScripts.Handler) as (base, hits):     # stands for a host outside the scope
+            log = []
+            self.assertEqual(pipeline._fetch_scripts(eng, log.append, [f"{base}/main.js", f"{base}/gone.js"]), {})
+        self.assertEqual(hits, [])                              # not even the one that would 404
+        self.assertEqual(log, ["scripts: 2 address(es) outside the scope are not asked for", "scripts: 0 on disk"])
+
+    def test_arsenals_own_requests_stop_at_the_scope(self):
+        from arsenal import web
+        eng = self._narrowed()
+        with _server(TestScripts.Handler) as (base, hits):
+            for url in (f"{base}/main.js", "http://four.honda.test/main.js"):
+                with self.assertRaises(web.OutOfScope, msg=url):
+                    web.get(eng, url)
+        self.assertEqual(hits, [])
+
+    def test_no_stage_works_on_a_live_host_outside_the_scope(self):
+        eng = self._eng(self.SCOPE, dry=True)
+        eng.store.add("live", "http://four.honda.test", "httpx")
+        log = []
+        self.assertEqual(pipeline.crawl(eng, log.append), "no live hosts to crawl (run the active stage first)")
+        self.assertEqual(pipeline.discover(eng, log.append),
+                         "no live hosts to discover content on (run the active stage first)")
+        self.assertEqual(pipeline.scan(eng, log.append), "no live hosts to scan (run the active stage first)")
+        self.assertEqual(log, ["left alone: 1 live host(s) outside the scope: http://four.honda.test",
+                              "crawl: no live hosts (run active first)",
+                              "left alone: 1 live host(s) outside the scope: http://four.honda.test",
+                              "discover: no live hosts",
+                              "left alone: 1 live host(s) outside the scope: http://four.honda.test",
+                              "scan: no live hosts"])
+        self.assertEqual(self._runs(eng), [])
 
 
 class TestJsPassesEndToEnd(_Engagement):
@@ -736,6 +822,23 @@ class TestNucleiSelection(unittest.TestCase):
     def _eng(profile):
         return type("Eng", (), {"profile": profile})()
 
+    def setUp(self):
+        # an empty templates directory of its own: what a profile selects is tested
+        # here, not what this machine has installed. With the real templates, those
+        # that send a request to another host are left out as well
+        # (TestTemplatesThatLeaveTheTarget).
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in ("http/exposures", "http/misconfiguration", "http/technologies",
+                     "http/vulnerabilities", "http/miscellaneous", "http/cnvd",
+                     "http/exposed-panels", "http/default-logins", "http/takeovers",
+                     "http/token-spray", "http/credential-stuffing", "http/osint"):
+            (Path(tmp.name) / name).mkdir(parents=True)
+        for patch in (mock.patch.dict(os.environ, {"NUCLEI_TEMPLATES_DIRECTORY": ""}),
+                      mock.patch.object(pipeline, "_NUCLEI_ROOTS", (Path(tmp.name),))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_quick_standard_and_deep(self):
         quick = config.load_profiles()["quick"]
         standard = config.load_profiles()["standard"]
@@ -801,6 +904,20 @@ def _nuclei_finding(matcher=None):
 
 class TestNucleiStage(_Engagement):
 
+    def setUp(self):
+        super().setUp()
+        # the profile's own selection, on an empty templates directory: with the real
+        # templates a few are left out because they leave the target
+        # (TestTemplatesThatLeaveTheTarget), and this command would end with them
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in config.load_profiles()["quick"]["nuclei"]["templates"]:
+            (Path(tmp.name) / name).mkdir(parents=True)
+        for patch in (mock.patch.dict(os.environ, {"NUCLEI_TEMPLATES_DIRECTORY": ""}),
+                      mock.patch.object(pipeline, "_NUCLEI_ROOTS", (Path(tmp.name),))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_the_command_carries_the_set_and_no_update_check(self):
         eng = self._eng("domain: target.com\n", dry=True)
         eng.store.add("live", "http://target.com", "httpx")
@@ -850,12 +967,12 @@ class TestNucleiStage(_Engagement):
         label = " [http/exposures + http/misconfiguration + http/technologies]"
         found = "nuclei: +1 finding(s) on 1 host(s): 1 info"
         log, warnings = self._scan_with({"errors": "10", "requests": "100", "matched": "1"})
-        self.assertIn(found + " — 10 error(s) on 100 request(s)" + label, log)
+        self.assertIn(found + " — 10 error(s) on 100 request(s) by nuclei's count" + label, log)
         self.assertEqual(warnings, ["nuclei: 10 error(s) on 100 request(s): the scan is incomplete. Look at "
                                     "the target (rate limiting? a WAF?), then re-run with --force"])
         # a few are named in the same line, and are no problem; none are not mentioned
         log, warnings = self._scan_with({"errors": "2", "requests": "100", "matched": "1"})
-        self.assertIn(found + " — 2 error(s) on 100 request(s)" + label, log)
+        self.assertIn(found + " — 2 error(s) on 100 request(s) by nuclei's count" + label, log)
         self.assertEqual(warnings, [])
         log, warnings = self._scan_with({"errors": "0", "requests": "100", "matched": "1"})
         self.assertIn(found + label, log)
@@ -863,7 +980,8 @@ class TestNucleiStage(_Engagement):
         # Nothing found: _run_tool says why that means little; the stage does not say
         # it twice.
         log, warnings = self._scan_with({"errors": "2", "requests": "1", "matched": "0"}, findings=0)
-        self.assertIn("nuclei: +0 finding(s) on 1 host(s): nothing — 2 error(s) on 1 request(s)" + label, log)
+        self.assertIn("nuclei: +0 finding(s) on 1 host(s): nothing — 2 error(s) on 1 request(s) by "
+                      "nuclei's count" + label, log)
         self.assertEqual(warnings, [])
 
     def test_what_v14_stored_is_brought_up_to_date_and_nothing_is_lost(self):
@@ -911,6 +1029,320 @@ class TestNucleiStage(_Engagement):
             pipeline.scan(eng, log.append)
             self.assertFalse([l for l in log if "earlier version" in l], log)
             self.assertEqual(eng.store.counts(), {"live": 1, "vuln": 1, "info": 3, "tech": 1})
+
+
+class TestTemplatesThatLeaveTheTarget(_Engagement):
+    """A few of nuclei's templates do not test the target: they send a request to
+    somebody else — a token found on the target to its vendor, the domain to
+    Microsoft. The scope guard sees the hosts it hands to nuclei and nothing a
+    template does with them (13 Dec: one request to login.microsoftonline.com, and
+    the finding was stored under that host). So the templates themselves are read,
+    every run, and those are left out."""
+
+    # shapes taken from the shipped templates (nuclei-templates, 13 Dec)
+    AZURE = ("id: azure-domain-tenant\ninfo:\n  name: Microsoft Entra ID Tenant ID - Detect\n"
+             "flow: http(1) && http(2)\nhttp:\n  - raw:\n      - |\n"
+             "        @Host: https://login.microsoftonline.com:443\n"
+             "        GET /common/userrealm/?user=x HTTP/1.1\n        Host: login.microsoftonline.com\n")
+    SLACK = ("id: slack-bot-token\nhttp:\n  - method: GET\n    path:\n      - \"{{BaseURL}}\"\n"
+             "  - raw:\n      - |\n        @Host: https://slack.com:443\n        POST /api/auth.test HTTP/1.1\n")
+    MAPBOX = ("id: mapbox-token-disclosure\nhttp:\n  - method: GET\n    path:\n      - \"{{BaseURL}}\"\n"
+              "  - raw:\n      - |\n        @Host: https://api.mapbox.com:443\n"
+              "        GET /geocoding/v5/mapbox.places/Los%20Angeles.json HTTP/1.1\n")
+    RDAP = "id: rdap-whois\nhttp:\n  - method: GET\n    path:\n      - \"https://www.rdap.net/domain/{{Host}}\"\n"
+    INTERCOM = ("id: intercom\nhttp:\n  - method: GET\n    path:\n      - \"{{BaseURL}}\"\n"
+                "  - method: POST\n    path:\n      - \"https://api-iam.intercom.io/messenger/web/ping\"\n")
+    GEMINI = "id: gemini\nhttp:\n  - method: GET\n    path:\n      - \"https://generativelanguage.googleapis.com/v1/models?key={{token}}\"\n"
+    # not another host: the target's own name, or another port of it
+    UNIFI = "id: unifi\nhttp:\n  - raw:\n      - |\n        @Host: {{Host}}:9780\n        GET / HTTP/1.1\n"
+    NOHOST = "id: no-host-header\nhttp:\n  - raw:\n      - |\n        @Host: {{Hostname}}\n        GET / HTTP/1.1\n"
+    # a proxy-style request line: it is the target that is asked, to fetch something else
+    PROXY = ("id: open-proxy-internal\nhttp:\n  - raw:\n      - |\n        GET http://192.168.0.1/ HTTP/1.1\n"
+             "        Host: 192.168.0.1\n    unsafe: true\n")
+    REFERENCE = ("id: ref\ninfo:\n  reference:\n    - https://blog.projectdiscovery.io/abusing-reverse-proxies/\n"
+                 "http:\n  - method: GET\n    path:\n      - \"{{BaseURL}}/a\"\n")
+    PLAIN = "id: plain\nhttp:\n  - method: GET\n    path:\n      - \"{{BaseURL}}\"\n"
+
+    FILES = {
+        "http/exposures/configs/azure-domain-tenant.yaml": AZURE,
+        "http/exposures/tokens/slack/slack-bot-token.yaml": SLACK,
+        "http/exposures/tokens/mapbox/mapbox-token-disclosure.yaml": MAPBOX,
+        "http/exposures/tokens/google/google-gemini-key-exposure.yaml": GEMINI,
+        "http/exposures/plain.yaml": PLAIN,
+        "http/exposures/proxy/open-proxy-internal.yaml": PROXY,
+        "http/misconfiguration/intercom-identity-misconfiguration.yaml": INTERCOM,
+        "http/misconfiguration/directory-listing-no-host-header.yaml": NOHOST,
+        "http/miscellaneous/rdap-whois.yaml": RDAP,
+        "http/technologies/tech-detect.yaml": PLAIN,
+        "http/vulnerabilities/unifi/unifi-create-user.yaml": UNIFI,
+        "http/token-spray/api-slack.yaml": SLACK,
+    }
+    LEAVING = {
+        "http/exposures/configs/azure-domain-tenant.yaml": ["login.microsoftonline.com"],
+        "http/exposures/tokens/google/google-gemini-key-exposure.yaml": ["generativelanguage.googleapis.com"],
+        "http/exposures/tokens/mapbox/mapbox-token-disclosure.yaml": ["api.mapbox.com"],
+        "http/exposures/tokens/slack/slack-bot-token.yaml": ["slack.com"],
+        "http/misconfiguration/intercom-identity-misconfiguration.yaml": ["api-iam.intercom.io"],
+    }
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        # every folder a profile names, so its selection validates against this root
+        for profile in config.load_profiles().values():
+            for name in ((profile.get("nuclei") or {}).get("templates") or []) + \
+                    ((profile.get("nuclei") or {}).get("exclude") or []):
+                (self.root / name).mkdir(parents=True, exist_ok=True)
+        for rel, text in self.FILES.items():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text(text)
+        for patch in (mock.patch.dict(os.environ, {"NUCLEI_TEMPLATES_DIRECTORY": ""}),
+                      mock.patch.object(pipeline, "_NUCLEI_ROOTS", (self.root,))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _profile(self, name):
+        return type("Eng", (), {"profile": config.load_profiles()[name]})()
+
+    def test_each_way_of_naming_another_host_is_found(self):
+        for text, hosts in [(self.AZURE, ["login.microsoftonline.com"]), (self.SLACK, ["slack.com"]),
+                            (self.MAPBOX, ["api.mapbox.com"]), (self.RDAP, ["www.rdap.net"]),
+                            (self.INTERCOM, ["api-iam.intercom.io"]), (self.GEMINI, ["generativelanguage.googleapis.com"])]:
+            self.assertEqual(pipeline._other_hosts(text), hosts, text)
+        for text in (self.UNIFI, self.NOHOST, self.PROXY, self.REFERENCE, self.PLAIN):
+            self.assertEqual(pipeline._other_hosts(text), [], text)
+
+    def test_they_are_left_out_of_every_set_and_the_command_says_so(self):
+        quick = self._profile("quick")
+        self.assertEqual(pipeline.nuclei_leaving(quick, *pipeline.nuclei_selection(quick)), self.LEAVING)
+        left_out = ",".join(sorted(self.LEAVING))
+        self.assertEqual(pipeline.nuclei_args(quick),
+                         "-t http/exposures,http/misconfiguration,http/technologies -et " + left_out)
+        # standard selects more folders: the WHOIS lookup is in, and the list is sorted
+        with_rdap = ",".join(sorted([*self.LEAVING, "http/miscellaneous/rdap-whois.yaml"]))
+        standard = self._profile("standard")
+        self.assertEqual(pipeline.nuclei_args(standard), "-t " + ",".join(
+            config.load_profiles()["standard"]["nuclei"]["templates"]) + " -et " + with_rdap)
+        # deep: what the profile already leaves out is not named twice
+        deep = self._profile("deep")
+        self.assertEqual(pipeline.nuclei_args(deep),
+                         "-t http -et http/token-spray,http/credential-stuffing,http/osint," + with_rdap)
+        # automatic mode takes what it detects from everything: everything is read,
+        # and no folder is left out by a profile
+        self.assertEqual(pipeline.nuclei_args(type("Eng", (), {"profile": {}})()),
+                         "-as -et " + ",".join(sorted([*self.LEAVING, "http/miscellaneous/rdap-whois.yaml",
+                                                       "http/token-spray/api-slack.yaml"])))
+
+    def test_without_a_templates_directory_nothing_can_be_checked_and_the_scan_says_so(self):
+        eng = self._eng("domain: target.com\n", dry=True)
+        eng.store.add("live", "http://target.com", "httpx")
+        with mock.patch.object(pipeline, "_NUCLEI_ROOTS", (self.root / "nowhere",)), \
+             mock.patch.object(pipeline, "WARNINGS", []):
+            pipeline.scan(eng, [].append)
+            self.assertEqual(pipeline.WARNINGS, [
+                "nuclei: no templates directory was found, so none could be checked for the requests "
+                "it sends to another host"])
+            self.assertEqual(pipeline.nuclei_leaving(eng, ["http"], []), {})
+
+    def test_a_template_that_cannot_be_named_fails_the_stage_instead_of_running(self):
+        (self.root / "http/exposures/bad name.yaml").write_text(self.SLACK)
+        eng = self._eng("domain: target.com\n", dry=True)
+        eng.store.add("live", "http://target.com", "httpx")
+        reason = pipeline.scan(eng, [].append)
+        self.assertTrue(reason.startswith("template 'http/exposures/bad name.yaml' sends a request to "
+                                          "another host, and its file name cannot be given to nuclei"), reason)
+        self.assertEqual(self._runs(eng), [])                    # nuclei was not started
+
+    def test_the_scan_names_what_it_left_out_and_keeps_the_list(self):
+        eng = self._render_only(self._eng("domain: target.com\n"))
+        eng.store.add("live", "http://target.com", "httpx")
+        log = []
+        self.assertIsNone(pipeline.scan(eng, log.append))
+        self.assertEqual(log[0], "nuclei: 5 template(s) of the set are not run: they send a request to "
+                                 "another host (api-iam.intercom.io, api.mapbox.com, generativelanguage.googleapis.com, "
+                                 "login.microsoftonline.com, slack.com). The list: recon/nuclei_left_out.txt")
+        self.assertEqual((eng.dir / "recon/nuclei_left_out.txt").read_text(), "".join(
+            f"{t}\t{', '.join(hs)}\n" for t, hs in sorted(self.LEAVING.items())))
+        self.assertIn("-et http/exposures/configs/azure-domain-tenant.yaml", pipeline.nuclei_args(eng))
+
+    def test_a_finding_from_outside_the_scope_is_not_stored(self):
+        # the real line's shape (13 Dec): `host` is the target, `matched-at` is Microsoft
+        outside = json.dumps({
+            "template": "http/exposures/configs/azure-domain-tenant.yaml", "template-id": "azure-domain-tenant",
+            "type": "http", "host": "target.com", "matched-at": "https://login.microsoftonline.com:443/honda.com/v2.0/.well-known/openid-configuration",
+            "info": {"name": "Microsoft Entra ID Tenant ID - Detect", "severity": "info",
+                     "tags": ["azure", "exposure"]}, "extracted-results": ["11111111-2222-3333-4444-555555555555"]})
+        eng = self._render_only(self._eng("domain: target.com\n"))
+        eng.store.add("live", "http://target.com", "httpx")
+
+        def run(tool, template, subs, timeout=1800):
+            if tool == "nuclei":
+                Path(subs["outfile"]).write_text(_nuclei_finding("x-frame-options") + "\n" + outside + "\n")
+            return {"tool": tool, "cmd": template.format(**subs), "rc": 0, "secs": 0}
+        eng.runner.run = run
+        log = []
+        self.assertIsNone(pipeline.scan(eng, log.append))
+        self.assertEqual(eng.store.values("info"), ["HTTP Missing Security Headers (x-frame-options) @ http://target.com"])
+        self.assertIn("nuclei: +1 finding(s) on 1 host(s): 1 info (1 outside the scope dropped)", "\n".join(log))
+        self.assertIn("nuclei\tinfo\tMicrosoft Entra ID Tenant ID - Detect @ https://login.microsoftonline.com:443",
+                      (eng.dir / "out_of_scope.log").read_text())
+        # and the row an earlier run stored under that host is not shown as a finding
+        eng.store.add("info", "Microsoft Entra ID Tenant ID - Detect @ https://login.microsoftonline.com:443",
+                      "nuclei", {"severity": "info", "template": "azure-domain-tenant"})
+        from arsenal import report
+        md = report.build_markdown(eng)
+        self.assertNotIn("login.microsoftonline.com", md)
+        self.assertIn("HTTP Missing Security Headers (x-frame-options)", md)
+
+
+class TestRedirects(_Engagement):
+    """httpx no longer follows a redirect itself (tools.yaml): it followed every one
+    silently, to the https of a site already probed on http — two live hosts for
+    one — and to hosts the scope did not cover. The active stage follows a redirect
+    where the scope allows the address it points at, and only there."""
+
+    # an address scope adds the bare address to the probe list; this one covers
+    # 127.0.0.1 and no name, so the probe list is what naabu is taken to have found
+    SCOPE = "in_scope:\n  cidrs: [127.0.0.0/8]\n"
+
+    class Front(_Handler):
+        """A front end: its front page sends the browser to the API host."""
+        api = ""
+
+        def do_GET(self):
+            if self.path == "/":
+                self.send_response(302)
+                self.send_header("Location", f"{self.api}/api/root")
+                self.end_headers()
+            else:
+                super().do_GET()
+
+    class Api(_Handler):
+        routes = {"/api/root": (200, "text/html",
+                                b"<html><head><title>API</title></head><body>{}</body></html>")}
+
+    def _engagement(self, port, answers):
+        """An engagement with that one port open, and a runner whose httpx answers
+        from `answers`: {address asked: what it says}. What httpx is asked is kept."""
+        eng = self._eng(self.SCOPE)
+        eng.httpx_inputs = []
+        eng.store.add("port", f"127.0.0.1:{port}", "naabu", {"ip": "127.0.0.1", "port": port})
+
+        def run(tool, template, subs, timeout=1800):
+            if tool == "httpx":
+                asked = [u for u in Path(subs["infile"]).read_text().split("\n") if u]
+                eng.httpx_inputs.append(asked)
+                Path(subs["outfile"]).write_text("".join(
+                    json.dumps(answers.get(u, {"url": u, "status_code": 200})) + "\n" for u in asked))
+            return {"tool": tool, "cmd": template.format(**subs), "rc": 0, "secs": 0}
+        eng.runner.run = run
+        return eng
+
+    def test_the_api_host_a_front_end_redirects_to_becomes_a_live_host(self):
+        # until now the API host was never recorded, so no stage ever looked at it
+        with _server(self.Front) as (front, _), _server(self.Api) as (api, _):
+            eng = self._engagement(front.rsplit(":", 1)[1], {
+                front.rsplit("://", 1)[1]: {"url": front, "status_code": 302, "location": f"{api}/api/root"},
+                f"{api}/api/root": {"url": f"{api}/api/root", "status_code": 200, "title": "API",
+                                    "webserver": "nginx"}})
+            log = []
+            self.assertIsNone(pipeline.active(eng, log.append))
+            self.assertEqual(eng.httpx_inputs, [[front.rsplit("://", 1)[1]], [f"{api}/api/root"]])
+        self.assertEqual(eng.store.values("live"), [api])                # the front end itself is not a host
+        live = eng.store.rows("live")[0]
+        self.assertEqual((live["data"]["at"], live["data"]["title"], live["data"]["webserver"]),
+                         (f"{api}/api/root", "API", "nginx"))
+        self.assertEqual([(r["value"], r["data"]) for r in eng.store.rows("redirect")],
+                         [(front, {"status": 302, "location": f"{api}/api/root"})])
+        self.assertIn("httpx: following 1 redirect(s) the scope allows", log)
+        self.assertIn("httpx: +1 live web host(s) behind redirects", log)
+
+    def test_a_redirect_inside_the_same_origin_makes_that_origin_live(self):
+        # a site whose front page sends every visitor to a page of its own
+        with _server(self.Front) as (front, _):
+            eng = self._engagement(front.rsplit(":", 1)[1], {
+                front.rsplit("://", 1)[1]: {"url": front, "status_code": 301, "location": "/final"},
+                f"{front}/final": {"url": f"{front}/final", "status_code": 200, "title": "final page"}})
+            log = []
+            self.assertIsNone(pipeline.active(eng, log.append))
+        self.assertEqual(eng.store.values("live"), [front])              # once, and as an origin
+        self.assertEqual(eng.store.rows("live")[0]["data"]["title"], "final page")
+        self.assertEqual(len(eng.httpx_inputs), 2)
+
+    def test_to_an_address_the_scope_does_not_cover_it_is_not_followed_and_says_so(self):
+        # the same machine, by a name this scope does not cover
+        with _server(self.Front) as (front, _):
+            other = front.replace("127.0.0.1", "localhost")
+            eng = self._engagement(front.rsplit(":", 1)[1], {
+                front.rsplit("://", 1)[1]: {"url": front, "status_code": 302, "location": f"{other}/api/root"}})
+            log = []
+            reason = pipeline.active(eng, log.append)
+        self.assertEqual(reason, "no live web hosts, so the target was never reached (see the warnings above)")
+        self.assertEqual(log[-1], f"httpx: {front} redirects to {other}, which the scope does not cover: "
+                                  f"not followed. Add it to scope.yaml if the programme allows it")
+        self.assertEqual(eng.store.values("live"), [])
+        self.assertEqual(len(eng.httpx_inputs), 1)                       # asked once
+
+    def test_a_refusal_is_said_once(self):
+        # the lab run of 13 Dec: one origin redirects out of scope and another in, and
+        # the refusal came a second time after the round that followed the other one
+        with _server(self.Front) as (front, _), _server(self.Api) as (api, _):
+            other = front.replace("127.0.0.1", "localhost")
+            eng = self._engagement(front.rsplit(":", 1)[1], {})
+            eng.store.add("redirect", front, "httpx", {"status": 301, "location": f"{api}/api/root"})
+            eng.store.add("redirect", f"{front}/old", "httpx", {"status": 302, "location": f"{other}/api/root"})
+            log = []
+            pipeline._follow_redirects(eng, log.append)
+        self.assertEqual([l for l in log if "not followed" in l],
+                         [f"httpx: {front}/old redirects to {other}, which the scope does not cover: "
+                          f"not followed. Add it to scope.yaml if the programme allows it"])
+        self.assertEqual(eng.store.values("live"), [api])
+
+    def test_an_origin_that_is_live_already_is_not_asked_for_again(self):
+        # the shape of 13 Dec: http://site answers 301 to https://site, which is live
+        with _server(self.Front) as (front, _):
+            https = front.replace("http://", "https://")
+            eng = self._engagement(front.rsplit(":", 1)[1], {front: {"url": front, "status_code": 200}})
+            eng.store.add("live", https, "httpx")
+            eng.store.add("redirect", front, "httpx", {"status": 301, "location": f"{https}/"})
+            log = []
+            pipeline._follow_redirects(eng, log.append)
+            self.assertEqual((eng.httpx_inputs, log), ([], []))
+
+    def test_a_loop_of_redirects_does_not_go_round_forever(self):
+        # each address is asked once; then nothing is left that was not followed
+        with _server(self.Front) as (front, _):
+            a, b = f"{front}/a", f"{front}/b"
+            eng = self._engagement(front.rsplit(":", 1)[1], {
+                a: {"url": a, "status_code": 302, "location": b},
+                b: {"url": b, "status_code": 302, "location": a}})
+            eng.store.add("redirect", front, "httpx", {"status": 302, "location": a})
+            pipeline._follow_redirects(eng, [].append)
+            self.assertEqual(eng.httpx_inputs, [[a], [b]])
+
+    @unittest.skipUnless(shutil.which("httpx"), "httpx is not installed")
+    def test_with_the_real_httpx(self):
+        with _server(self.Api) as (api, hits), _server(self.Front) as (front, _):
+            self.Front.api = api
+            eng = self._eng(self.SCOPE)
+            infile, out = eng.out("_httpx_in.txt"), eng.out("httpx.out")
+            infile.write_text(front.rsplit("://", 1)[1] + "\n")
+            res, msg = pipeline._run_tool(eng, "httpx", pipeline._cmd(eng, "httpx"),
+                                          {"infile": str(infile), "outfile": str(out)})
+            self.assertIsNone(msg)
+            self.assertEqual(eng.ingest("httpx", out)[0], 1)
+            self.assertEqual((eng.store.values("live"), eng.store.values("redirect")), ([], [front]))
+            pipeline._follow_redirects(eng, [].append)
+            self.assertEqual(eng.store.values("live"), [api])
+            self.assertEqual(eng.store.rows("live")[0]["data"]["title"], "API")
+            self.assertIn("/api/root", [p for _, p in hits])              # asked for by the second pass
+            # the commands of both passes, as the real runner logged them
+            commands = " ".join(r.get("cmd", "") for r in map(
+                json.loads, (eng.dir / "activity.log").read_text().splitlines()))
+            self.assertEqual(commands.count("-location -json"), 2)
+            self.assertNotIn("-fr", commands)
 
 
 class TestOnlyTools(_Engagement):
@@ -964,10 +1396,11 @@ class TestOnlyTools(_Engagement):
 
     def test_a_stage_run_with_a_selection_says_so(self):
         with _server(_Handler) as (base, _):
-            self.eng.store.add("live", base, "httpx")
-            pipeline.only_tools(self.eng, ["listing"])
+            eng = self._render_only(self._eng())
+            eng.store.add("live", base, "httpx")
+            pipeline.only_tools(eng, ["listing"])
             log = []
-            self.assertTrue(pipeline.run_stage(self.eng, "discover", log.append, force=True))
+            self.assertTrue(pipeline.run_stage(eng, "discover", log.append, force=True))
         self.assertIn("only listing: the other tools of this stage are not run", log)
         # said once: not again for every other tool of the stage
         self.assertFalse([line for line in log if "not selected" in line], log)
@@ -976,37 +1409,82 @@ class TestOnlyTools(_Engagement):
         # `done` would make the next full run skip the stage, and with it every tool
         # that did not run: on a fresh engagement, ffuf, feroxbuster and arjun
         with _server(_Handler) as (base, _):
-            self.eng.store.add("live", base, "httpx")
-            pipeline.only_tools(self.eng, ["listing"])
+            eng = self._render_only(self._eng())
+            eng.store.add("live", base, "httpx")
+            pipeline.only_tools(eng, ["listing"])
             log = []
-            self.assertTrue(pipeline.run_stage(self.eng, "discover", log.append, force=True))
-        self.assertIsNone(self.eng.store.stage_status("discover"))
+            self.assertTrue(pipeline.run_stage(eng, "discover", log.append, force=True))
+        self.assertIsNone(eng.store.stage_status("discover"))
         self.assertIn("\\[discover] not marked done: only listing of its tools ran. A full run runs the "
                       "rest of the stage.", log)
 
     def test_a_done_stage_stays_done_when_one_of_its_tools_is_run_again(self):
-        self.eng.store.mark_stage("discover", "done")
         with _server(_Handler) as (base, _):
-            self.eng.store.add("live", base, "httpx")
-            pipeline.only_tools(self.eng, ["listing"])
+            eng = self._render_only(self._eng())
+            eng.store.mark_stage("discover", "done")
+            eng.store.add("live", base, "httpx")
+            pipeline.only_tools(eng, ["listing"])
             log = []
-            self.assertTrue(pipeline.run_stage(self.eng, "discover", log.append, force=True))
-        self.assertEqual(self.eng.store.stage_status("discover"), "done")
+            self.assertTrue(pipeline.run_stage(eng, "discover", log.append, force=True))
+        self.assertEqual(eng.store.stage_status("discover"), "done")
         self.assertFalse([line for line in log if "not marked done" in line], log)
 
     def test_selecting_every_tool_of_a_stage_is_the_stage(self):
-        self.eng.store.add("live", "http://target.com", "httpx")
-        self.assertEqual(pipeline.only_tools(self.eng, list(pipeline.STAGE_TOOLS["scan"])), ["scan"])
-        self.assertTrue(pipeline.run_stage(self.eng, "scan", lambda msg: None, force=True))
-        self.assertEqual(self.eng.store.stage_status("scan"), "done")
+        with _server(_Handler) as (base, _):
+            eng = self._render_only(self._eng())
+            eng.store.add("live", base, "httpx")
+            self.assertEqual(pipeline.only_tools(eng, list(pipeline.STAGE_TOOLS["scan"])), ["scan"])
+            self.assertTrue(pipeline.run_stage(eng, "scan", lambda msg: None, force=True))
+        self.assertEqual(eng.store.stage_status("scan"), "done")
 
     def test_a_tool_disabled_in_tools_yaml_does_not_keep_its_stage_open(self):
         # xnLinkFinder never runs: the crawl stage is complete without it
         with _server(_Handler) as (base, _):
-            self.eng.store.add("live", base, "httpx")
-            pipeline.only_tools(self.eng, [t for t in pipeline.STAGE_TOOLS["crawl"] if t != "xnLinkFinder"])
-            self.assertTrue(pipeline.run_stage(self.eng, "crawl", lambda msg: None, force=True))
-        self.assertEqual(self.eng.store.stage_status("crawl"), "done")
+            eng = self._render_only(self._eng())
+            eng.store.add("live", base, "httpx")
+            pipeline.only_tools(eng, [t for t in pipeline.STAGE_TOOLS["crawl"] if t != "xnLinkFinder"])
+            self.assertTrue(pipeline.run_stage(eng, "crawl", lambda msg: None, force=True))
+        self.assertEqual(eng.store.stage_status("crawl"), "done")
+
+    def test_a_dry_run_stores_nothing_and_marks_no_stage(self):
+        # Until 13 Dec a dry run marked its stage `done` like any other, and the real
+        # run that followed skipped it: the stealth engagement's passive stage on
+        # honda.com. It also filed again whatever an earlier run had left in recon/.
+        eng = self._eng("domain: target.com\n", dry=True)
+        eng.store.add("live", "http://target.com", "httpx")
+        eng.out("gau.out").write_text("http://target.com/x?y=1\nhttp://other.com/z\n")
+        eng.out("katana.out").write_text("http://target.com/app.js\n")
+        log = []
+        self.assertTrue(pipeline.run_stage(eng, "passive", log.append, force=True))
+        self.assertTrue(pipeline.run_stage(eng, "crawl", log.append, force=True))
+        tools = [t for t, _ in self._runs(eng)]
+        self.assertEqual(tools.count("gau"), 1)                        # the commands were rendered
+        self.assertEqual(tools.count("katana"), 1)
+        self.assertEqual((eng.store.stage_status("passive"), eng.store.stage_status("crawl")), (None, None))
+        self.assertIsNone(eng.store.get_meta("profile"))
+        self.assertEqual(eng.store.counts(), {"live": 1})              # nothing filed, nothing dropped
+        self.assertFalse((eng.dir / "out_of_scope.log").exists())
+        self.assertEqual([l for l in log if "dry run" in l], [
+            "\\[passive] dry run: nothing was run and nothing was stored",
+            "\\[crawl] dry run: nothing was run and nothing was stored"])
+        # a stage that would end with nothing to show is not marked failed either
+        bare = self._eng("domain: target.com\n", "bare", dry=True)
+        self.assertFalse(pipeline.run_stage(bare, "discover", log.append, force=True))
+        self.assertIsNone(bare.store.stage_status("discover"))
+        # nor does the scan stage bring old rows up to date or redact what they hold
+        eng.out("nuclei.out").write_text(_nuclei_finding("x-frame-options"))
+        eng.store.add("vuln", "HTTP Missing Security Headers @ target.com", "nuclei",
+                      {"severity": "info", "template": "http-missing-security-headers", "tags": ["misconfig"],
+                       "matched": "http://target.com/"})
+        eng.store.add("info", "X @ http://target.com", "nuclei",
+                      {"severity": "info", "template": "x", "matched": "http://target.com/",
+                       "extracted": ["API_key=AAAAAAAAAAAAAAAAAAAAAAAA"]})
+        before = {r["value"]: r["data"] for r in eng.store.rows("vuln") + eng.store.rows("info")}
+        with mock.patch.object(pipeline, "_NUCLEI_ROOTS", (self.home / "no-templates",)):
+            self.assertTrue(pipeline.run_stage(eng, "scan", log.append, force=True))
+        after = {r["value"]: r["data"] for r in eng.store.rows("vuln") + eng.store.rows("info")}
+        self.assertEqual(after, before)
+        self.assertEqual(eng.store.stage_status("scan"), None)
 
     def test_a_stage_that_fails_on_one_tool_is_marked_failed_whatever_ran(self):
         eng = self._eng("domain: 127.0.0.1\n")

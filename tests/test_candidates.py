@@ -9,6 +9,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from arsenal.candidates import candidates, crawl_seeds, write_candidates
 
+# The lists are checked against the scope before anything is sent with them (13 Dec).
+# These tests are about junk, so everything they store stands for in-scope addresses.
+_EVERYTHING = type("Scope", (), {"allows": staticmethod(lambda value: True)})()
+
 
 class _Store:
     def __init__(self, urls):
@@ -19,7 +23,7 @@ class _Store:
 
 
 def _c(urls):
-    return candidates(type("Eng", (), {"store": _Store(urls)})())
+    return candidates(type("Eng", (), {"store": _Store(urls), "scope": _EVERYTHING})())
 
 
 class TestArchiveJunk(unittest.TestCase):
@@ -134,7 +138,7 @@ class TestWrittenFiles(unittest.TestCase):
         # regression: the files were still written with a payload URL as the sample
         with tempfile.TemporaryDirectory() as d:
             eng = type("Eng", (), {"store": _Store(["http://target.com/Login.asp?RetURL=/x&XNYy=2'"]),
-                                   "dir": Path(d)})()
+                                   "dir": Path(d), "scope": _EVERYTHING})()
             write_candidates(eng)
             line = (Path(d) / "candidates" / "params.txt").read_text().splitlines()[0]
             self.assertTrue(line.startswith("http://target.com/Login.asp?RetURL=&XNYy=\t"), line)
@@ -196,6 +200,26 @@ class TestTransportHandshakes(unittest.TestCase):
     def test_they_are_not_crawl_seeds(self):
         eng = type("Eng", (), {"store": _Store(self.URLS)})()
         self.assertEqual(crawl_seeds(eng, ["http://target.com"]), [])
+
+
+class TestScopeOfTheLists(unittest.TestCase):
+    """The candidate lists are what dalfox and arjun are given, and the Burp feed.
+    They are checked against the scope when they are built, not only when each
+    address entered the store: on 13 Dec an engagement narrowed to one host held
+    1,078 of another host's addresses in its lists, from before the scope changed."""
+
+    def test_only_what_the_scope_allows_is_a_candidate(self):
+        from arsenal.candidates import clean_urls
+        from arsenal.scope import Scope
+        eng = type("Eng", (), {
+            "store": _Store(["http://one.honda.test/search?q=1", "http://four.honda.test/login?user=",
+                             "http://four.honda.test/admin", "http://four.honda.com/x?y=1"]),
+            "scope": Scope({"domain": "honda.test", "in_scope": {"domains": ["one.honda.test"]}})})()
+        cands = candidates(eng)
+        self.assertEqual(sorted(cands), ["params", "sqli", "xss"])
+        # a clean URL is its own sample: the value stays in it
+        self.assertTrue(all(u == ["http://one.honda.test/search?q=1"] for u in cands.values()), cands)
+        self.assertEqual(clean_urls(eng), {"http://one.honda.test/search?q=1"})
 
 
 if __name__ == "__main__":

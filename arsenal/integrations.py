@@ -52,11 +52,12 @@ def sync_tracker(eng, tracker_path: Path, log):
 # ---------------- Burp feed ----------------
 def burp_urls(eng) -> tuple[list[str], int]:
     """(urls, left_out): the application's own URLs, in the order the feed sends
-    them, and how many stored URLs are not among them."""
+    them, and how many stored URLs are not among them. Only what the scope allows
+    today: the feed sends every one of them."""
     from .candidates import candidates, clean_urls
     stored = set(eng.store.values("url"))
     clean = clean_urls(eng)
-    urls = list(dict.fromkeys(eng.store.values("live") + sorted(clean)))
+    urls = list(dict.fromkeys(eng.scope.in_scope(eng.store.values("live")) + sorted(clean)))
     for items in candidates(eng).values():
         urls.extend(items)
     return list(dict.fromkeys(urls))[:2000], len(stored - clean)
@@ -108,6 +109,8 @@ def burp_feed(eng, log, proxy="http://127.0.0.1:8080", list_only=False):
     log(f"burp: {len(urls)} url(s) to feed through {proxy}" + (f", no faster than {rate} a second" if rate else ""))
     ok = fail = unanswered = 0
     for i, u in enumerate(urls):
+        if not eng.scope.allows(u):         # nothing is sent outside the scope, whatever built the list
+            continue
         if rate and i:
             time.sleep(1 / rate)
         req = urllib.request.Request(u, headers={"User-Agent": "arsenal-burp-feed"})

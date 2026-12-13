@@ -12,6 +12,11 @@ from . import __version__
 USER_AGENT = f"arsenal/{__version__}"
 
 
+class OutOfScope(ValueError):
+    """A request was asked for outside the engagement's scope. Raised before
+    anything is sent."""
+
+
 class _InScopeRedirects(urllib.request.HTTPRedirectHandler):
     """Follows a redirect only when the engagement's scope allows the target."""
 
@@ -40,7 +45,12 @@ def _opener(eng):
 def get(eng, url: str, limit: int | None = None, timeout: int = 20) -> tuple[bytes, str]:
     """GET `url`. Returns (the body, or its first `limit` bytes; the URL that
     answered). Raises HTTPError for an error status — and for a redirect that
-    leaves the scope — and URLError or OSError when nothing answers."""
+    leaves the scope — and URLError or OSError when nothing answers.
+    The scope is checked here, before the request, and not only where the caller
+    built its list: whatever else is missed, nothing of arsenal's own is sent
+    outside the engagement."""
+    if not eng.scope.allows(url):
+        raise OutOfScope(f"{url} is outside the scope of this engagement")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with _opener(eng).open(req, timeout=timeout) as resp:
         return resp.read() if limit is None else resp.read(limit), resp.geturl()

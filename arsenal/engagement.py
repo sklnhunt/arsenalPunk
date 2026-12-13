@@ -79,7 +79,12 @@ class Engagement:
     _IP_DERIVED_TOOLS = ("dnsx", "naabu")
 
     def ingest(self, tool: str, outfile: Path, scope_filter: bool = True):
-        """Parse a tool's output and store in-scope assets. Returns (kept, dropped)."""
+        """Parse a tool's output and store in-scope assets. Returns (kept, dropped).
+        Nothing is filed in a dry run: no tool has run, and what is in `outfile`
+        is an earlier run's — on 13 Dec a dry run of a whole stage also marked it
+        `done`, and the real run that followed skipped it (run_stage)."""
+        if self.runner.dry_run:
+            return 0, 0
         from . import parsers
         kept = dropped = 0
         tuples = parsers.parse(tool, Path(outfile))
@@ -90,6 +95,16 @@ class Engagement:
         for kind, value, data in tuples:
             if kind in ("url", "live", "resolved", "subdomain", "ip", "port", "endpoint", "takeover"):
                 if scope_filter and not self.scope.allows(value):
+                    dropped += 1
+                    self._drop(kind, value, tool)
+                    continue
+            if kind in ("vuln", "info", "tech") and scope_filter:
+                # where it was found. A nuclei finding is named after the address it
+                # matched, and a template can match somewhere that is not the target
+                # (13 Dec: one under login.microsoftonline.com, from a template that
+                # asked Microsoft about the domain). Not this engagement's finding.
+                where = (data or {}).get("matched")
+                if where and not self.scope.allows(where):
                     dropped += 1
                     self._drop(kind, value, tool)
                     continue

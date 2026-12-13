@@ -1,13 +1,13 @@
 # Pentest Arsenal — Status & Plan
 
-_As of 12 Dec 2026 · Krunal Savaliya_
+_As of 13 Dec 2026 · Krunal Savaliya_
 
 **This file (`~/pentestArsenal/STATUS.md`, inside the git repo) is the source of truth.**
 All arsenal work happens in WSL. The Desktop folder only holds the Excel tracker, which
 arsenal reads through `/mnt/c`.
 
 A web-app pentest + bug-bounty toolkit: a methodology checklist, a 221-case test
-tracker, a WSL toolchain, and **arsenal** (v1.5.0), a scope-aware Python orchestrator
+tracker, a WSL toolchain, and **arsenal** (v1.5.1), a scope-aware Python orchestrator
 that runs the recon/enumeration pipeline with hard scope enforcement, per-tool
 provenance, and candidate lists for manual testing. It never auto-exploits.
 
@@ -21,6 +21,23 @@ runs had left (section 4.4): a tool that found nothing is no longer reported as 
 tool problem, a tool whose requests failed says how many, a target that stopped
 answering is left alone, and `arsenal doctor` compares every installed tool with the
 version its template and parser were validated with.
+
+**On 13 Dec the other three profiles ran for the first time** — `stealth`, `standard`
+and `deep` — on five hosts of a production domain that sits behind a CDN, under a
+private bug-bounty programme (section 5.4). Each ran from end to end. They also showed
+what no lab had: a stored URL is not checked against the scope when a later stage uses
+it, a template can send a request outside the scope, a secret stands in a report, and a
+CDN refused one tool and arsenal reported "0 paths found".
+
+**v1.5.1 holds the scope where those runs showed it slipping** (section 4.5): a stored
+address is checked again wherever a list is built from it, a template that would ask
+another host is not run, the crawler stays on the hosts it is given, what a finding
+extracts is stored by name, a dry run writes nothing, and a redirect is followed only where
+the scope covers — the address it leads to becomes a live host of its own. It is held by
+297 tests and by one run of every stage through the real `arsenal run` on a lab built for
+it (section 5.5). **It has not run on a real site.** And one thing it does not hold: the
+headless crawl is a browser, and it loads what an in-scope page references, on any host
+(section 7). The rest of what 13 Dec found is open, in section 7.1.
 
 ---
 
@@ -52,7 +69,7 @@ API Top 10 / LLM Top 10 / Agentic Top 10. Lives on Windows (edited in Excel); WS
 - **Wordlists:** SecLists, PayloadsAllTheThings, OneListForAll, Assetnote API routes, DNS lists
 - **Installed but not used by arsenal:** xnLinkFinder (disabled, section 4.3)
 
-### 1.4 arsenal — recon orchestrator (v1.5.0)
+### 1.4 arsenal — recon orchestrator (v1.5.1)
 
 | Stage | Tools |
 | --- | --- |
@@ -64,10 +81,27 @@ API Top 10 / LLM Top 10 / Agentic Top 10. Lives on Windows (edited in Excel); WS
 
 Behaviour that matters when you rely on it:
 
-- **Scope guard.** Every host, IP and URL is checked against `scope.yaml` before use; exclusions
-  win. A bare IP is out of scope unless covered by `in_scope.cidrs`, resolved by arsenal itself
-  from an in-scope domain — and then for the rest of the engagement, across runs — or **the
-  address the engagement is scoped to**. Dropped items go to `out_of_scope.log`.
+- **Scope guard.** Every host, IP and URL is checked against `scope.yaml` when it enters the
+  store and before a tool is given it; exclusions win. A bare IP is out of scope unless covered
+  by `in_scope.cidrs`, resolved by arsenal itself from an in-scope domain — and then for the
+  rest of the engagement, across runs — or **the address the engagement is scoped to**. Dropped
+  items go to `out_of_scope.log`. **Since 13 Dec the same check runs again wherever a list is
+  built from what is stored** — the scripts the crawl reads, the hosts the discover and scan
+  stages work on, the candidate lists, the Burp feed — and a stage says what it left alone
+  (`left alone: 4 live host(s) outside the scope: …`). Two holes this closed are in section 4.5.
+- **Redirects are followed by arsenal, not by httpx.** httpx is run without `-fr`. A 3xx is
+  stored as a `redirect` with the address it points to; arsenal follows it to that address
+  only, at most three in a row and each address once. An address the scope covers becomes a
+  live host of its own (a front end on one name, its API on another). One it does not cover is
+  not requested: `httpx: … redirects to …, which the scope does not cover: not followed. Add
+  it to scope.yaml if the programme allows it`. The report has a *Redirects* table.
+- **The crawler stays on the hosts it is given.** katana's own scope is the root domain of
+  each seed, and it navigates to what it finds there: on 13 Dec an engagement narrowed to
+  five hosts had its crawl report 1,538 addresses on 26 other hosts of the domain. It is now
+  given each seed's own name as its scope (`-fs fqdn`) and follows no redirect (`-dr`). What
+  that does not hold is in section 7: the headless crawl is a browser.
+- **A dry run writes nothing.** `--dry-run` prints the commands and changes nothing: no stage
+  is marked, and nothing is filed — also when `--tool` narrows the run.
 - **The scope may be an address.** `domain: 172.24.77.67` is the target itself: in scope from the
   start, with no names to enumerate.
 - **`ports` names what naabu scans.** `ports: [3000]` in `scope.yaml` replaces naabu's top 1,000
@@ -102,7 +136,9 @@ Behaviour that matters when you rely on it:
   as a clean scan: no finding, exit 0, nothing said. `-stats` prints a JSON line every few
   seconds, and the last one says how many requests failed. They are named with the findings
   (`— 65 error(s) on 5553 request(s)`); one in ten makes the run a warning; an empty result
-  with failed requests is never reported as `nothing found`.
+  with failed requests is never reported as `nothing found`. The count is nuclei's own and with
+  some template sets reads above the wire (section 4.5): it is a measure of failure, not of
+  the rate.
 - **The active stage stops when no name resolves** — `[active] FAILED: no name in scope resolves
   (taarget.com): check the spelling, and that DNS works from here` — instead of running naabu,
   dnsx and httpx against nothing and reporting all three for writing nothing.
@@ -128,7 +164,11 @@ Behaviour that matters when you rely on it:
   and automatic mode found none on an application built to be vulnerable. A technology is now
   `tech`, any other `info` is `info` — one row per missing security header — and a finding names
   the host as the URL it was found on. Rows an engagement scanned under v1.4 still holds are
-  moved to the new kinds, not deleted.
+  moved to the new kinds, not deleted. **The templates of a set that send a request to another
+  host are not run.** They are read off the templates before each scan — 17 under `quick`, 18
+  under `standard`, 19 under `deep` on a checkout of December 2026 — are named in the log with
+  the hosts they ask, and are listed in `recon/nuclei_left_out.txt`. A finding matched outside
+  the scope is dropped as it is filed.
 - **Candidate lists are filtered.** Archive junk (control characters, malformed parameter names,
   query strings on static files, every spelling of `../`) and real-time transport handshakes
   (`socket.io/` polling: a new URL per poll) are left out; a pattern whose only archived variants
@@ -142,7 +182,14 @@ Behaviour that matters when you rely on it:
 - **nmap's port-table name is not a detection.** When no fingerprint matches, nmap names the
   service after the port's registered name (`ppp` for 3000); arsenal stores that as unidentified.
 - **Secrets never enter the store.** trufflehog results are stored as detector + location; so are
-  jsluice's.
+  jsluice's, and since 13 Dec so is what a nuclei finding **extracts** (`API_key=<value not
+  stored>`, and the same for anything shaped like a key). `arsenal report` redacts rows an
+  earlier version stored as they came. The tool's own file, `recon/nuclei.out`, is not rewritten.
+- **The report opens with what to look at first.** *Look at these first* names, by class, the
+  vulnerabilities, the exposed credentials and files (a credential before a bucket), directory
+  listings, secrets in code, XSS, takeovers and sensitive paths. Until 13 Dec a credential
+  disclosure on a production host was one informational row of 72. Findings about hosts the
+  scope does not cover are not in the report at all.
 - **amass v5 is handled as what it is:** `enum` (the engine collects) then `subs` (prints the
   names). arsenal starts the engine only when none is running and stops, and reaps, the one it
   started; an engine that was already running is left alone. amass binds port 4000 on every
@@ -151,7 +198,8 @@ Behaviour that matters when you rely on it:
   version its template and parser were checked against on a real target. doctor reads what is
   installed — from the tool, its pipx package, or the Go module in the binary — and compares;
   `arsenal run` warns before the first stage when they differ. dnsReaper and graphw00f print no
-  version; tlsx, graphw00f and wpscan have never been validated.
+  version; graphw00f and wpscan have never been validated; tlsx first read real TLS output on
+  13 Dec and has no pin yet.
 - **`arsenal sync` rewrites the tracker in place and keeps the file as it was** beside it as
   `<name>.bak.xlsx`. It changes only the Status and Notes columns of the Recon sheet.
 - **`arsenal burp` feeds the application's own URLs** — the live hosts, the stored URLs that are
@@ -175,10 +223,12 @@ arsenal status | candidates | report | burp [--proxy <url>] [--list] | sync | tr
 `~/pentestArsenal` is a git repo (branch `main`): code, config/, tests/, README, ROADMAP, this file.
 Wordlists, cloned tool repos, ARTEX, jars and backups are gitignored.
 Tags: `v1.1.0` (as shipped) → `v1.2.0` (scope hardening) → `v1.3.0` (real-data fixes) →
-`v1.4.0` (addresses, ports, JS endpoints) → `v1.5.0` (what a tool says about a target).
+`v1.4.0` (addresses, ports, JS endpoints) → `v1.5.0` (what a tool says about a target) →
+`v1.5.1` (the scope held where a list is built from the store, and in what a tool does on
+its own).
 
 ```bash
-cd ~/pentestArsenal && python3 -m unittest discover -s tests -p 'test_*.py'     # 261 tests
+cd ~/pentestArsenal && python3 -m unittest discover -s tests -p 'test_*.py'     # 297 tests
 ```
 
 Parser tests use output shapes taken from the tool versions installed on this machine. Seven run
@@ -200,6 +250,9 @@ store under four threads, and the version check against made-up binaries and pac
 | `~/engagements/vulnasp/` | First test engagement (testasp.vulnweb.com): all five stages run with `quick`; the passive stage re-run under v1.5 on 11 Dec (section 5.3) |
 | `~/engagements/juice/` | Second test engagement (Juice Shop on `172.24.77.67:3000`). The discover stage was interrupted by the target's restart and finished without repeating the fuzzers (section 5.2); re-run under v1.5 on 11 Dec: the JavaScript passes, the listing check and the scan stage (section 5.3) |
 | `~/engagements/_backup/` | Each engagement as it was under v1.4, before anything v1.5 wrote to it: `vulnasp-before-v1.5.tar.gz`, `juice-before-v1.5.tar.gz` |
+| `~/engagements/honda-survey/` | 13 Dec: the passive survey of a production domain that chose the five hosts of the runs below. Wildcard scope, 10 req/s; 4,260 names, 46,755 archived URLs |
+| `~/engagements/honda-stealth/`, `honda-standard/`, `honda-deep/` | 13 Dec: the three profiles that had never run, on five hosts of that domain (section 5.4). **`honda-standard/recon/nuclei.out` — the tool's own file, which arsenal does not rewrite — holds a key that a nuclei finding extracted.** It is not in that store or report since the same day (section 4.5). Treat the file as sensitive |
+| `~/engagements/_nuclei-templates-no-default-logins/` | A copy of the nuclei templates with `http/default-logins` emptied, made on 13 Dec so that no default-login attempt is made on this target. It is used only when **both** `NUCLEI_TEMPLATES_DIR` and `NUCLEI_TEMPLATES_DIRECTORY` point at it (section 5.4). It is a snapshot: it does not follow `nuclei -update-templates` |
 | `~/engagements/*/console_*.log` | Console output of each stage as it ran |
 | `C:\Users\ksava\OneDrive\Desktop\Pentest Arsenal\...\WebApp_Pentest_Tracker_2026.xlsx` | Tracker (edit in Excel) |
 | `C:\...\Pentest Arsenal\arsenal-orchestrator\`, `arsenal-v1.1.tar.gz`, `PentestArsenal_Status.md` | **Stale. Superseded by this repo. Safe to delete** |
@@ -286,6 +339,11 @@ lookup 73 ms.
 - **jsluice** (pinned to a 2024 commit): `query` on a local file prints one JSON-encoded value
   per capture and no file name, and ignores `#match?` predicates; `secrets` prints the secret
   itself, which the parser never stores.
+- **Akamai's Kona rules refuse ffuf on sight** (four of five `honda.com` hosts, 13 Dec): 403 on
+  every path, and ffuf's `-ac` then filters the 403 and reports 0 paths. feroxbuster, nuclei,
+  dalfox, httpx, Python and a headless browser were answered by the application from the same
+  machine. A `curl -A "<nuclei's User-Agent>"` is refused too, so a User-Agent test proves
+  nothing about whether a tool gets through; only the tool's own request does.
 
 ---
 
@@ -373,6 +431,67 @@ read what a tool *found*, and nothing else it said.
 | **`arsenal burp` said nothing for 8 s per URL** on a listener it could not reach: 11 minutes for the juice engagement, 20 for a port the firewall drops | it says how many it will send, stops after three in a row without an answer, and names the Windows host's address from the routing table. `--list` prints the URLs, for a feed from somewhere else |
 | dnsReaper has no package to install; theHarvester's `master` needs Python 3.14; dnsReaper's requirements need `pkg_resources`, which setuptools 81 removed | dnsReaper from a checkout at 2.0.3 with its own venv, theHarvester from git tag 4.11.1, `setuptools<81` |
 | Doctor's version check was wrong three ways before it was right: httpx read as 0.28.1 (the Python package in the user site, not the Go binary), dnsreaper as "3.12" (a traceback path), subfinder as "v2.17.0" | only a Python script is asked for a package version; the version pattern knows paths and words; the number is captured without its `v` |
+
+### 4.5 Found on 13 Dec, and fixed in v1.5.1
+
+Found by the first runs of `stealth`, `standard` and `deep` (section 5.4), and one of them
+while preparing this release; fixed in v1.5.1. The common root cause of the scope rows: the
+guard stood at the door of the store and of each command line, and not where a list is built
+from what is already stored, nor in what a tool does on its own once it has started.
+
+| Problem | Fix |
+| --- | --- |
+| **A stored address was not checked again when a later stage used it.** The crawl's script list and the candidate lists were built from every stored URL, and no stage asked whether a live host was still in scope | the scope is checked wherever a list is built: the live hosts of crawl, discover and scan (`_live`), the scripts the crawl reads (`crawl`, `_fetch_scripts`), the candidate lists (`candidates._analyze`), the Burp feed (`integrations`); and arsenal's own fetch (`web.get`) refuses an address outside the scope. A stage says what it left alone |
+| **The crawler's own scope was the root domain of each host it was given.** katana navigates to what it finds within it, whatever the engagement's `scope.yaml` says | it is given each host's own name as its scope (`-fs fqdn`): it stays on the live hosts, which are in scope by then. See the numbers below |
+| **A nuclei template could send a request outside the scope.** The guard checks the hosts it hands to nuclei and cannot see what a template asks for. One of the `deep` set asked a third-party host for the domain's tenant, and the finding was stored under that host | the templates are read before each scan for a request to a host other than the target's — `@Host:` on a raw request, an absolute `path:` — and those are left out with `-et`: 17 under `quick`, 18 under `standard`, 19 under `deep`, about 850 in automatic mode. Named in the log, listed in `recon/nuclei_left_out.txt`, counted by `arsenal doctor`. A finding whose `matched-at` is outside the scope is dropped as it is filed; the report leaves out such rows from an earlier store |
+| **What a nuclei finding extracted was stored and printed as it came.** A credential-disclosure template writes the key it found into its result | `extracted` is stored redacted — `API_key=<value not stored>`, and the same for anything shaped like a key — and `arsenal report` goes through rows an earlier version stored as they came. The tool's own file, `recon/nuclei.out`, is not rewritten |
+| **A finding nobody weighed.** A credential disclosure on a production host was one informational row of 72 | the report opens with *Look at these first*: by class, the vulnerabilities, the exposed credentials and files, directory listings, secrets in code, XSS, takeovers, sensitive paths |
+| **A dry run marked its stage `done`**, so the real run that followed skipped it | a dry run marks no stage — running, done or failed — records no profile and files nothing, with `--tool` as without. The CLI's help said of `--tool` that it "counts as done"; it does not, and the help says so |
+| **`httpx -fr` followed every redirect silently**: to the https of a site already probed on http (two live hosts for one), and it would have followed one out of the scope. The API host a front end redirects to was never recorded, so no stage looked at it | httpx runs without `-fr`. A 3xx is stored as a `redirect` with where it points. arsenal follows it itself, to that address only, at most three in a row and each address once: one the scope covers is asked and becomes a live host of its own; one it does not cover is not requested, and is named in the console and in the report's *Redirects* table |
+| **nuclei's count read 33.2 and 36.0 requests a second under a ceiling of 30.** It is not what was sent | nothing to hold down: the limiter holds the average of a run (measured below). The count is nuclei's own, and above the wire; the scan's line now says `by nuclei's count` |
+| **One malformed address crashed the scope guard** (`Invalid IPv6 URL`) and ended the passive stage after waymore's 11 minutes | the exception is one dropped address |
+
+**The crawler, on 13 Dec.** `honda-standard` is scoped to five hosts. Its katana output
+holds 2,170 addresses: 505 on the five, **1,538 on 26 other hosts of the domain** (1,037 on
+one of them), and 127 on 63 hosts of others. The last were listed by the headless crawl and
+not requested — a lab showed that afterwards. The 1,538 are within katana's own scope, the
+root domain, where what it finds it navigates to: inside the programme's scope, outside the
+engagement's. It most likely explains the 1,800 s the crawl ran for (section 5.4).
+
+**nuclei's rate, measured on the wire.** Local servers only, nuclei's default concurrency —
+as arsenal runs it. `-rl 30` in the first five runs (105–115 s of sending in the first three,
+about 75 s in the next two), `-rl 60` in the last.
+
+| Templates | Target | On the wire | The busiest ten seconds | nuclei's own line | Received / counted |
+| --- | --- | --- | --- | --- | --- |
+| `standard` | HTTPS, answers in 250 ms | 28.8 a second | 33.2 a second | 34 a second, 3,979 requests | 3,329 / 3,979 = 0.84 |
+| `deep` | HTTPS, answers in 250 ms | 26.2 | 28.9 | 42, 4,489 | 2,833 / 4,489 = 0.63 |
+| `deep` | plain HTTP, no delay | 26.1 | 29.1 | 42, 4,496 | 2,833 / 4,496 = 0.63 |
+| `quick` | plain HTTP; HTTPS | 28.3; 27.7 | not measured | 33; 31 | 2,190 / 2,501; 2,075 / 2,374 |
+| 4,000 simple templates | plain HTTP and HTTPS, answers in 200 ms | 30.3–30.5 | not measured | 30 | 1.03–1.06 |
+| `quick` | plain HTTP, the lab run of section 5.5 | 53 | 64.7 | 5,516 requests | about 5,050 / 5,516 = 0.92 |
+
+So the ceiling is held as an average, and by one ten-second window it was not: 33.2 under
+`standard` at 30, 64.7 at 60 in the lab run. An average allows a window above it, and one
+came. **For a programme that counts every second, set the engagement's `rate_limit` below the
+programme's limit.** The count in `— N error(s) on M request(s)` is good for what it was
+added for, the share that failed; it is not a number of requests to divide by the time.
+
+**How it was checked.** 297 tests, against throwaway local servers where a tool is involved;
+and once through the real `arsenal run`, every stage, on a lab built for the purpose
+(section 5.5). On the engagements of 13 Dec, with no traffic to the target (section 5.4): dry
+runs with `--force` change nothing in the stores or the reports, and name 19 and 18 templates
+left out; `honda-deep`'s candidate lists and Burp feed hold one host's addresses; the key is
+in neither store nor report.
+
+**Changed by hand in those engagements, with the new code.** Four rows in which an earlier
+version stored an extracted value as it came are redacted; the four reports are written again;
+one finding matched outside the scope is dropped from `honda-deep`'s store.
+
+**What is not claimed.** None of it has run on a real site: the one run of all of it together
+was on a lab made for it. What the headless browser does on its own is not held (section 7).
+A template that leaves the target is found by reading its text. The other three groups of
+section 7.1 are open.
 
 ---
 
@@ -498,12 +617,115 @@ code was then run on Windows — against that listener, and on a copy of the eng
 WSL. The feed itself is verified against a real Burp. From WSL it still stops after three: the
 listener has to be bound to more than loopback for that hop to exist.
 
+### 5.4 The three profiles that had never run (13 Dec 2026)
+
+A production domain behind a CDN, under a private bug-bounty programme Krunal works on. The
+engagements are `honda-survey`, `honda-stealth`, `honda-standard` and `honda-deep`. This
+section keeps to what the tool did; what it found on the target is in those folders, and is
+the programme's business rather than this repo's.
+
+**How the five hosts were chosen.** The survey resolved 3,982 names of the domain. 24 public
+sites were asked once each. All sit behind Akamai; nineteen of the 24 answer httpx with 403,
+and four of the five below answer every request from ffuf's client with 403. Five answered
+200 to each tool's own identity — `marine`, `engines`, `corporate`, `motocompacto` and
+`aichat` (`*.honda.com`) — and every engagement below is scoped to those five names (`deep`:
+to `aichat` alone, the one host on which every tool gets through). `rate_limit: 30`
+everywhere, the programme's own limit being unknown. Krunal's choice for this target: **no
+default-login attempt**, so nuclei ran on a copy of the templates with `http/default-logins`
+emptied — which needs both `NUCLEI_TEMPLATES_DIR` (nuclei's) and `NUCLEI_TEMPLATES_DIRECTORY`
+(arsenal's) set to it. **Without them, a scan stage on these engagements runs the
+default-login templates.**
+
+What was done by hand, because v1.5.0 could not. Four of the five are fixed since (section 4.5);
+one is still open (section 7.1):
+
+| Why | By hand |
+| --- | --- |
+| The dry run had marked the passive stage `done`, so the real run skipped it | the stage run with `--force` |
+| One malformed archived address (`http://http[[www.…/robots.txt`) crashed the passive stage after waymore's 11 minutes | waymore's output filed without that line, with `Engagement.ingest('waymore', …)`: 1,282,675 dropped, 5,199 kept, 2 min 21 s |
+| `http://` and `https://` of one site stored as two live hosts: 10 for 5 sites | the `http://` rows dropped with `store.rewrite` |
+| Archived addresses with a port that does not match their scheme (`https://host:80/…`) stopped the crawl: `no longer accepts connections` | 67 dropped; the four JS passes then run with `--tool`. **Still open** |
+| The `deep` engagement's crawl listed the scripts of four hosts it is not scoped to | 5,132 of its 5,153 stored URLs dropped during nuclei's run, before dalfox built its targets |
+
+**`stealth`** — the passive sources and httpx; no port scan, no fuzzer, no scanner.
+
+| Stage | Outcome |
+| --- | --- |
+| passive | 3 min 21 s. asnmap 2.5 s, +1 CIDR. subfinder 99 s, +5 names (3,883 out of scope dropped). theHarvester 115 s, +8 (2,308 dropped). amass 11 s, +0. urlfinder 31 s, 1,768 dropped. gau 181 s, 46,702 dropped. waymore 185 s, 83,515 dropped. dnsReaper: nothing to take over, **reported as a tool problem** |
+| active | 21 s. alterx, dnsx, httpx: 5 live hosts |
+
+**`standard`** — `common.txt` (4,751 words) in place of the profile's 63,088, and `ports:
+[80, 443]`, both in `scope.yaml`: naabu's `-exclude-cdn` does not know Akamai's edge and had
+started a 1,000-port scan of an address that other sites share.
+
+| Stage | Outcome |
+| --- | --- |
+| passive | 13 min 38 s, ended by the crash above. gau 233 s: **wrote nothing and said nothing** (181 s and 46,702 URLs an hour before, on `stealth`). waymore 643 s: 1.29 million addresses for the domain, 5,199 of them the five hosts' |
+| active | 2 min 5 s. puredns 33 s, dnsx 7 s, naabu 13 s (10 open ports), nmap 4 runs of 14–18 s, httpx 6 s: **10 live hosts** — the five sites twice |
+| crawl | 35 min. **katana hit its 1,800 s ceiling**: 505 URLs kept and 1,665 links dropped — 1,538 of them on 26 other hosts of the domain, which the crawler had gone to (section 4.5) — from the 5 hosts and 300 known endpoints. 197 script addresses: 56 answer 404, 125 on disk. The stage stopped on a false "no longer accepts connections". The four JS passes then, by hand, 23 s: jsluice +74 URLs, jsluice-strings +23 endpoints, jsluice-methods +13, jsluice-secrets 0 |
+| discover | 51 min 48 s. ffuf 163 s on `aichat` (+2) and 279–324 s on each of the other four: **+0 on all four, because Akamai refused it and its own calibration hid that** (section 3). feroxbuster reached the application: +7 on `aichat` (links it extracted from pages), +0 on the other four. arjun: 45 runs on 45 URLs, 0 parameters. wafw00f: Kona SiteDefender ×4, an AWS load balancer. **tlsx: 5 TLS records — the first real output its parser has read.** 0 listings among 200 paths |
+| scan | nuclei's first run was stopped by mistake at 14% (6,318 requests, 3 findings: a `curl` with nuclei's User-Agent was refused, and that was taken for nuclei's own result). Run again in full: **23 min, 45,882 requests by nuclei's count, 81 findings — 69 info, 12 tech, 0 vuln — and 532 failed requests (1.2%)**. dalfox 201 s on 119 endpoints, 0 XSS |
+
+**`deep`** on `aichat` alone — `raft-small-directories` (20,115 words) in place of the
+profile's 119,600, for a first run on a production target.
+
+| Stage | Outcome |
+| --- | --- |
+| active | 47 s. 1 live host, ports 80 and 443 |
+| crawl | 2 min. katana 23.5 s, +6 URLs. jsluice +13 URLs, jsluice-strings +3, jsluice-methods +1, secrets 0 — but the crawl asked for 171 script addresses, and 103 of the 104 in its script list belong to the four other hosts (section 4.5) |
+| discover | 23 min 14 s. ffuf 675 s: 0 paths. feroxbuster 683 s, 20,125 requests: +1, and that the site root's own redirect. The one answer that was not a 404 was S3's "no longer supports SOAP" notice on `/soap`. **Four times the words of `standard`, and nothing it had not already found**; what the store holds for the host came from the crawl, not from the fuzzing |
+| scan | 9 min 19 s. nuclei with the deep set (10,539 template files): 559 s, 20,147 requests by nuclei's count, **16 findings — 11 info, 5 tech, 0 vuln — 53 failed requests (0.3%)**. Against `standard` on the same host it added one template's result, and that one is not the target's (section 4.5). dalfox: `no parameterised endpoints to test` — the host has none, so **the deep profile's dalfox step was not exercised** |
+
+**Since then, with the changed code and no traffic to the target** (section 4.5). Four rows in
+which an earlier version stored an extracted value as it came are redacted in the stores of
+`honda-standard` and `honda-deep`, and the four reports are written again. One finding matched
+outside the scope is dropped from `honda-deep`'s store. Dry runs with `--force` — crawl,
+discover and scan on `honda-deep`, scan on `honda-standard` — change nothing in the stores or
+the reports, and name 19 and 18 templates that are not run. `honda-deep`'s candidate lists and
+Burp feed hold one host's addresses, 10 URLs.
+
+**What was sent.** About 165,000 requests to the target — an estimate, since most of it is
+counted where a tool counts. The fuzzers about 24,000 each under `standard` and 20,115 +
+20,125 under `deep`: 29.8 and 29.5 requests a second, under the ceiling of 30. nuclei counted
+52,200 and 20,147. **The first record took that for the rate — 33.2 and 36.0 — and it is not
+what was sent**: its counter reads above the wire, and by what a local server received with
+the same templates it was about 43,700 requests under `standard` and about 12,700 under `deep`
+(section 4.5). katana's and arjun's are estimates.
+
+**What was left on disk.** `out_of_scope.log` is 334 MB in `honda-standard` and 173 MB in
+`honda-deep`: one line per dropped address, 1.29 million of them for one waymore run.
+`honda-deep/recon/js/` holds 100 script files that belong to the four other hosts.
+
+### 5.5 The v1.5.1 lab run (13 Dec 2026)
+
+The code released as v1.5.1, run once through the real `arsenal run`, every stage, on a lab
+built for it: four listeners on 127.0.0.1, and nothing leaves the machine. Engagement
+`lab151`, scoped to the address, `ports: [18081, 18082]`, `rate_limit: 60`, a 312-word list,
+profile `quick`. 174 s, exit code 0.
+
+| What the lab was | What the run did |
+| --- | --- |
+| A dry run of the fresh engagement first | nothing stored, no stage marked. (On 13 Dec a dry run had marked the `stealth` engagement's passive stage done) |
+| Port 18081: its root answers 301 to a site on port 18083 — a port in no list, never probed | `httpx: following 1 redirect(s) the scope allows`, then `+1 live web host(s) behind redirects`. It is the engagement's one live host, and crawl, discovery and scan all worked on it |
+| Port 18082: its root answers 302 to `http://localhost:18084`, an address the scope does not cover | `httpx: http://127.0.0.1:18082 redirects to http://localhost:18084, which the scope does not cover: not followed. Add it to scope.yaml if the programme allows it`. In this run the line came twice, once per round of following; said once since, and a test holds it. The report's *Redirects* table: `no: outside the scope`. **The active stage did not request that address** |
+| The site: a page, a script, API paths, `/metrics`, a `/.git/config`, a parameter that reflects what it is given, and a `/vendor` that answers 302 to the same out-of-scope address | crawl: katana 37.5 s, +8 URLs (1 dropped: a link straight to that address); four JS passes: +3 URLs, +3 endpoints, +2 with a method. Discovery: ffuf +6, feroxbuster +8, arjun 1 parameter. Scan: 17 templates left out; nuclei 97.3 s, 12 findings — 1 medium (`Git Configuration - Detect`), 1 tech, 10 info — 135 errors on 5,516 requests by nuclei's count; dalfox +1 XSS. The report's *Look at these first*: the Git configuration, the XSS, `.git/config (200)` and `/metrics (200)` |
+| **What the lab showed that is not held** | the headless crawl requested the out-of-scope address once, 38 s into the run: its browser followed the `/vendor` redirect. The direct link to that address it listed, and did not request. On the same lab, by hand: none of katana's scope options, nor `-dr`, stops that in headless mode; `-dr` does in plain mode (section 7) |
+
+**On the wire**, every request to each listener counted: 5,960 reached the site, about 5,050
+of them in nuclei's 95 s — 53 a second under a limit of 60, with one ten-second window of 647
+(section 4.5). The fuzzers and the crawler stayed well under.
+
+**Also seen:** a dry run of an engagement where nothing has run yet prints `FAILED` for every
+stage after the first, because there is nothing to show (section 7.1).
+
+The engagement and the lab were removed afterwards.
+
 ---
 
 ## 6. Current progress
 
 - [x] Checklist doc, Excel tracker, WSL toolchain
-- [x] Git repo, tags v1.1.0 → v1.5.0, 261 tests
+- [x] Git repo, tags v1.1.0 → v1.5.1, 297 tests
 - [x] **Every stage run on two real targets** (quick profile) and validated against real output;
   on Juice Shop the discover stage without a complete feroxbuster run
 - [x] DNS stall fix
@@ -518,8 +740,17 @@ listener has to be bound to more than loopback for that hop to exist.
 - [ ] `arsenal burp` **from WSL**: needs Burp's listener bound to the Windows host's address on
   the WSL network, and let through the firewall (section 3)
 - [ ] `arsenal triage` with `ai.allowed: true` (a decision per engagement)
-- [ ] A complete feroxbuster run at depth 1 on a target
-- [ ] `standard`, `deep` and `stealth` on a target
+- [x] A complete feroxbuster run on a target: at depth 2 on five hosts and at depth 4 on one
+  (13 Dec) — at depth 4 without recursion, nothing having been found to recurse into
+- [x] `standard`, `deep` and `stealth` on a target: once each, on five hosts of one production
+  domain (13 Dec, section 5.4); `deep` on one host, its dalfox step not exercised
+- [ ] tlsx's pin (`validated_with`), now that its parser has read real output
+- [x] **v1.5.1**: the scope-and-safety half of what the 13 Dec runs found open, and the
+  crawler's own scope (section 4.5) — run once through every stage on a lab (section 5.5)
+- [ ] **v1.5.1 on a real site.** On the first such run, look first at the redirect following
+  and at how much the crawler finds now that it is kept to the hosts it is given
+- [ ] The rest of what the 13 Dec runs found open (section 7.1), and holding the headless
+  crawl inside the scope: a fixes release comes before v1.6
 
 ---
 
@@ -527,12 +758,38 @@ listener has to be bound to more than loopback for that hop to exist.
 
 Read this before trusting a "0 findings" or an empty list.
 
-- **Only the `quick` profile has ever run.** `standard`, `deep` and `stealth` are untested on a
-  target (stealth's commands are checked by a test, not by a run), and so are the `standard` and
-  `deep` nuclei template sets.
+- **Each profile has run once.** `quick` on two lab targets; `stealth`, `standard` and `deep`
+  once each, on 13 Dec, on five hosts of one production domain — all behind one CDN, all
+  classic or static sites (section 5.4). `deep` ran on one host that has no parameterised
+  endpoint, so its dalfox step was not exercised, and its fuzzers never recursed.
+- **v1.5.1 has run on a lab only** (section 5.5). On the first run on a real site, look first
+  at the redirect following — it is the one that sends a request the earlier code did not:
+  one more to an address a redirect names, in scope, that was not live before — and at how
+  much the crawler still finds, now that it is kept to the hosts it is given.
+- **The headless crawl is a browser, and is not held to the scope in what it loads.** arsenal
+  gives it the live hosts only, and since v1.5.1 it navigates nowhere else: its scope is each
+  host's own name. But a page's own references are requested wherever they live — a script, a
+  font, an embed on another host — and a redirect from an in-scope page is followed to
+  wherever it leads. That is what any visitor's browser does, and katana has no option
+  against it in headless mode: `-dr` holds in plain mode only, and neither it nor the scope
+  options changed it on the lab. arsenal cannot see those requests — katana lists an address
+  outside its scope without saying it was requested, and says nothing of a redirect followed.
+  On the lab it was one request, to the address a page redirected to. **Holding it would take
+  a filtering proxy in front of the browser: a decision for the next version** (ROADMAP).
+- **`rate_limit` is held as an average, not in every second.** nuclei's limiter under `-rl 30`
+  gave 26–29 a second on the wire in three local runs, and one ten-second window of 33.2; at
+  60, in the lab run, 53 a second and a window of 647 (section 4.5). The other tools' limiters
+  have not been measured on the wire beyond that run: what is known of them is their own count
+  over the time they took.
+- **A template that leaves the target is found by reading its text**: a host written out in it
+  (`@Host:`, an absolute `path:`). A template that assembles a host at run time from something
+  the target answered is not seen. What a finding extracts is redacted by its shape; a value
+  that does not look like a key is stored as it is. And `recon/nuclei.out` is the tool's own
+  file: it holds what nuclei wrote, and is not rewritten.
 - **nuclei is not a test for SQL injection, SSRF or access control.** With the quick set it found
   the Prometheus metrics on Juice Shop (medium) and eight missing headers, where automatic mode
-  found nothing. testasp.vulnweb.com has not had its scan stage re-run under v1.5.
+  found nothing. testasp.vulnweb.com has not had its scan stage re-run under v1.5. On 13 Dec the
+  `standard` set found 81 items on five production hosts and not one `vuln`: 69 info, 12 tech.
 - **"Nothing found" rests on a reading of stderr.** A tool that fails with none of the failure
   words (`_FAILED_IN` in `pipeline.py`) and no error tag is reported as having found nothing.
   nuclei is protected by its own count of failed requests; the other tools are not.
@@ -543,11 +800,11 @@ Read this before trusting a "0 findings" or an empty list.
   through a wrapper arsenal does not know has none.
 - **arjun** runs on at most 25 endpoints per host, GET parameters only.
 - **xnLinkFinder is disabled.** Its entry in `tools.yaml` has the reasons and a working command.
-- **Not exercised on real data:** trufflehog (no `github_org` was set), the tlsx parser (tlsx has
-  only run on plain-HTTP targets), graphw00f, wpscan (not installed), feroxbuster at depth 1 (its
-  Juice Shop run was cut short by the restart; the parser was verified on the testasp file).
-  dnsReaper has run only on names with nothing to take over; the shape of a finding comes from an
-  unclaimed address made up for the purpose.
+- **Not exercised on real data:** trufflehog (no `github_org` was set), graphw00f (no GraphQL
+  among the five hosts of 13 Dec), wpscan (not installed; no WordPress among them). dnsReaper has
+  run only on names with nothing to take over; the shape of a finding comes from an unclaimed
+  address made up for the purpose. tlsx's parser read real TLS output for the first time on
+  13 Dec (5 records); one run does not set its pin.
 - **`arsenal burp` has not reached a real Burp from WSL.** The feed code has run against a real
   Burp — from Windows, on a copy of the engagement: 80 of 80 fed, 0 failed (section 5.3). From
   WSL it depends on Burp's listener being bound to more than loopback. `arsenal triage` has only
@@ -559,6 +816,48 @@ Read this before trusting a "0 findings" or an empty list.
 - **Tools update, and a version check is only as good as its pins.** `arsenal doctor` compares
   what is installed with `validated_with`. Three tools have no pin because they have never run
   on real output (tlsx, graphw00f, wpscan), and two print no version at all (dnsReaper, graphw00f).
+  tlsx has read real output since (13 Dec); its pin is still to be set.
+
+### 7.1 Found on 13 Dec, and open
+
+The scope-and-safety rows that stood here are fixed (section 4.5). What follows is open, in
+the order proposed for a fixes release.
+
+**What a tool said, and arsenal repeated**
+
+| Problem | Seen on 13 Dec | Proposed |
+| --- | --- | --- |
+| **A CDN refused a tool, and it read as "nothing found"** (section 3) | ffuf: `+0 paths found` on four of the five hosts, after 279–324 s and 4,751 requests on each | before the fuzzers, one calibration request with each tool's own client. A refusal is a sentence — `ffuf: refused by the target on every path` — and the tool is not run |
+| **naabu's `-exclude-cdn` does not know Akamai's edge addresses.** It began a 1,000-port scan of an address that other sites share | the survey; stopped before 400 connections, and `ports: [80, 443]` set in each scope. What nmap then found on the five hosts is the CDN's, not the application's: `AkamaiGHost` on 80 and 443 | skip a name that httpx marks as `cdn`, or scan only the ports httpx saw on it |
+| **A tool's legend read as an error.** dnsReaper prints `[ . = success, + = non-existent domain, x = error (likely rate-limiting)]`; "error" is in the legend | `⚠ dnsreaper: no output` on both profiles | a line that explains a notation is not a failure: `_FAILED_IN` is a list of words |
+| **gau wrote nothing in 233 s and said nothing** | `✓ gau (233.3s, nothing found)` on `standard`; 46,702 URLs in 181 s on `stealth` an hour before | a source that wrote nothing at all is `⚠`, not `nothing found` — as `expect_output` does for asnmap |
+| **gau is asked for the apex only.** Its command has no `--subs`, so it never looks at the names subfinder found | 46,702 URLs, all of `honda.com` and `www` | `--subs`, under the scope filter like every other source |
+| **A target is declared down by addresses that were never right.** `https://host:80/…` cannot be fetched, and its SSL error counts as a closed port | `[crawl] STOPPED: marine.honda.com:80 no longer accepts connections`; nothing was wrong with the host | a port that does not match the scheme is dropped before any request; one origin per live host |
+
+**Time and volume**
+
+| Problem | Seen on 13 Dec | Proposed |
+| --- | --- | --- |
+| **The store commits after every row** (`arsenal/store.py`): about 48 rows a second | by hand, 1.29 million dropped and 5,199 kept took 2 min 21 s; the stage itself had crashed first | one transaction per ingest |
+| **Archived addresses are kept as they come.** Nothing is chosen before the store: 1.29 million for one domain, 5,199 in scope, and many of those dead | `out_of_scope.log` of 334 MB; 75 of the 119 endpoints dalfox tested are `http://` addresses from the archive, none checked for being alive first; 56 of 197 scripts answer 404 | the filter proposed for v1.6: ask each address once, keep the alive and the parameterised, keep the rest as files; rank with AI where `ai.allowed` is true |
+| **One address, several spellings** — `http://` and `https://`, a `:80` on an `https://`, a trailing slash — each a row, a request and a candidate | 10 live hosts for 5 sites; the same 56 scripts asked for twice. The two origins per site are no longer stored since 13 Dec (section 4.5); the rest is | one origin per host; scheme, port and slash normalised before the store |
+| **A script that answered 404 is asked for again on every run** | the same 56 addresses, in the crawl and again in the JS passes | remember the answer |
+| **Two fuzzers over one wordlist:** ffuf and feroxbuster each ask for the whole list | about 24,000 + 24,000 requests under `standard` and 40,240 under `deep`, for +2 and +7 on one host and nothing on the other four | one fuzzer by default — feroxbuster: it extracts links, and it was answered where ffuf was refused — and the second as an option |
+| **Nothing says how much a run will send before it sends it.** The lists a profile ships with are 63,088 (`standard`) and 119,600 (`deep`) words, per host and per fuzzer, under a 20-minute ceiling per tool | both replaced in `scope.yaml`, by 4,751 and 20,115 words, for a first run on a production target | an estimate per stage before the first request (words × hosts × fuzzers), and a confirmation above a limit |
+| **katana runs to its ceiling:** 1,800 s and it was still going, with about 80 headless-browser processes to its name | `⚠ katana: timed out after 1800s (partial output kept)`: 505 URLs. 1,538 of the addresses it reported were on 26 other hosts of the domain (section 4.5): kept to its hosts since v1.5.1, a run should be far smaller — not measured | a limit on what it follows rather than on the clock, and its browser processes counted and reaped |
+| **nmap is run once per address**, and behind a CDN the address is not the host's: two of the five names shared one address at that moment, and the address two tools resolved the same name to was not the same | 4 runs for 5 hosts; the services are recorded under the CDN's addresses, so they cannot be tied to a host | the open ports of one address are asked once — and a name on a CDN is not port-scanned at all |
+| **A template exclusion is an environment variable and a copy of the templates** (section 5.4). Forgetting the variable on this target means default-login attempts | — | `nuclei: exclude:` in `scope.yaml`, passed to nuclei as `-exclude-templates`, and shown by `arsenal status` |
+
+**Noise in what is stored**
+
+| Problem | Seen on 13 Dec | Proposed |
+| --- | --- | --- |
+| **A dry run of an engagement where nothing has run yet prints `FAILED` for every stage after the first**, and `arsenal run` exits 1: there is nothing to show because nothing has run | the lab run of 13 Dec (section 5.5) | a dry run says that; a configuration error stays an error |
+| **The two fuzzers disagree on one host:** 2 paths and 7 on the same site, from the same list | `aichat`: ffuf +2, feroxbuster +7 — it extracts links from the pages it finds (10 on this host) | known; the reason to keep the one that extracts links |
+| **feroxbuster's one hit under `deep` was the site root.** `https://host/` is not the live host `https://host`, and the target of its redirect was not stored | `+1 paths found` | origins without a trailing slash. (The target of a redirect is stored since 13 Dec, section 4.5) |
+| **A query string without `=` is a parameter:** `?Paul%20Elias` became a parameter named "Paul Elias" and was handed to arjun | `arjun → https://marine.honda.com/?Paul%20Elias` | a parameter needs a name and an `=` |
+| **A path an app builds by concatenation comes out empty-named** — `assets/.css`, `config/.json`, `assets/assets/…`, `/:sessionId` — and is stored as a URL and listed as an endpoint | `honda-deep`: 4 of its 21 URLs | a path whose last segment is empty, or a route parameter, is not an endpoint |
+| **SAN names in a certificate are stored as a TLS record and not fed back as names** | `green.automobiles.honda.com`, `inlanding.honda.com`, in the five records | a SAN name under the scope's domains is a name to enumerate |
 
 ---
 

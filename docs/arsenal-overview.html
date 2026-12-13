@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>arsenal — where it sits in a pentest, and where it stands (v1.5.0)</title>
+<title>arsenal — where it sits in a pentest, and where it stands (v1.5.1)</title>
 <style>
   :root {
     --ink: #1b2330;
@@ -178,6 +178,7 @@
   .rails ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px 18px; }
   .rails li { margin: 0; font-size: 13px; padding-left: 20px; position: relative; }
   .rails li::before { content: "■"; position: absolute; left: 0; top: 1px; font-size: 10px; color: var(--accent); }
+  .rails li.warn::before { color: var(--part); }
 
   /* ---------- 3. where it stands ---------- */
   .meter { display: flex; margin: 4px 0 20px 36px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); }
@@ -247,15 +248,15 @@
   <div>
     <p class="eyebrow">Pentest Arsenal · the orchestrator</p>
     <h1>Where arsenal sits in a pentest, what is built, and where it stands</h1>
-    <p class="lede">Three pictures of arsenal as of v1.5.0. Everything stated here comes from
+    <p class="lede">Three pictures of arsenal as of v1.5.1. Everything stated here comes from
       <code>STATUS.md</code>, which stays the source of truth.</p>
   </div>
   <ul class="facts">
     <li><b>5</b><span>stages</span></li>
     <li><b>30</b><span>tools</span></li>
     <li><b>2</b><span>real targets</span></li>
-    <li><b>261</b><span>tests</span></li>
-    <li><b>v1.5.0</b><span>current</span></li>
+    <li><b>297</b><span>tests</span></li>
+    <li><b>v1.5.1</b><span>current</span></li>
   </ul>
 </header>
 
@@ -369,11 +370,11 @@
       <p class="q">What is hidden in paths and parameters?</p>
       <ul class="chips">
         <li class="ok">ffuf</li>
-        <li class="part" title="Its output was parsed from a real run, but it has never finished a run at its profile's depth.">feroxbuster</li>
+        <li class="part" title="Its output was parsed from real runs, and it has finished runs at depth 2 and 4 (13 Dec). It has never finished one that recursed.">feroxbuster</li>
         <li class="ok">arjun</li>
         <li class="own" title="arsenal's own step: asks known paths for a directory listing and records what it links to. Downloads nothing.">listing</li>
         <li class="ok">wafw00f</li>
-        <li class="part" title="Has only run on plain-HTTP targets: its parser has never seen TLS output.">tlsx</li>
+        <li class="part" title="Read real TLS output for the first time on 13 Dec (5 records). One run does not set its version pin.">tlsx</li>
         <li class="part" title="Never run on real data.">graphw00f</li>
         <li class="off" title="Not installed.">wpscan</li>
       </ul>
@@ -398,7 +399,7 @@
 
     <div class="after">
       <div><b>Candidate lists</b>by bug class: parameters, SQLi, XSS, SSTi, IDOR, inclusion, upload, admin</div>
-      <div><b>Report</b>the report, as Markdown and HTML</div>
+      <div><b>Report</b>opens with what to look at first; then the lists, as Markdown and HTML</div>
       <div><b>Burp feed</b>the application's own endpoints, one GET each</div>
       <div><b>Tracker sync</b>Recon rows In Progress, with evidence paths</div>
       <div class="gated"><b>AI triage</b>only when the client approves (<code>ai.allowed</code>); off by default</div>
@@ -408,14 +409,15 @@
   <div class="rails">
     <h3>What holds for every stage</h3>
     <ul>
-      <li><b>Scope first.</b> Every host, IP and URL is checked before a tool touches it; exclusions win.</li>
+      <li><b>Scope first.</b> Every host, IP and URL is checked before a tool touches it, and again wherever a list is built from what is stored; exclusions win.</li>
       <li><b>Never auto-exploits.</b> Recon through light scanning, then a to-do list.</li>
-      <li><b><code>rate_limit</code> is a hard ceiling</b> for every tool that sends traffic.</li>
+      <li><b><code>rate_limit</code> is set on every tool</b> that sends traffic, through its own limiter: it holds the average of a run, not each second.</li>
       <li><b>A target that stops answering is left alone.</b> The stage stops; nothing more is sent.</li>
       <li><b>Secrets never enter the store.</b> Only the kind of secret and where it lives.</li>
       <li><b>A "nothing" says why.</b> Nothing found, failed requests, or could not ask are three different reports.</li>
       <li><b>Tool versions are checked</b> before a run, against the versions they were validated with.</li>
       <li><b>One tool at a time</b> with <code>--tool</code>, without re-running its stage.</li>
+      <li class="warn"><b>The headless crawl is a browser.</b> It loads what a page references, on any host, and follows redirects: that part is not held to the scope.</li>
     </ul>
   </div>
 </section>
@@ -431,7 +433,8 @@
     <div class="off"><b>2</b>not in use</div>
   </div>
   <p class="meter-note">Both targets were run with the <code>quick</code> profile:
-    testasp.vulnweb.com, a classic multi-page site, and OWASP Juice Shop, a single-page app on an IP address and port.</p>
+    testasp.vulnweb.com, a classic multi-page site, and OWASP Juice Shop, a single-page app on an IP address and port.
+    On 13 Dec <code>standard</code>, <code>deep</code> and <code>stealth</code> ran once each on five hosts of a production domain.</p>
 
   <div class="cols">
     <div class="col proven">
@@ -453,10 +456,11 @@
       <ul>
         <li><b>dnsReaper, jsluice-secrets</b> ran, but nothing they look for has gone through them.</li>
         <li><b>trufflehog</b> never ran: no GitHub organisation was in scope.</li>
-        <li><b>feroxbuster</b> never finished a run at its profile's depth.</li>
-        <li><b>tlsx</b> only ever ran against plain-HTTP targets.</li>
+        <li><b>feroxbuster</b> finished runs at depth 2 and 4 (13 Dec), never one that recursed.</li>
+        <li><b>tlsx</b> read real TLS output once (13 Dec); its version pin is still to be set.</li>
         <li><b>graphw00f</b> never ran on real data; <b>wpscan</b> is not installed.</li>
-        <li><b><code>standard</code>, <code>deep</code> and <code>stealth</code></b> have never run on a target.</li>
+        <li><b>v1.5.1's changes</b> have run through every stage on a lab built for them, and not yet on a real site.</li>
+        <li><b>The headless crawl</b> loads what a page references on any host, and follows redirects: not held to the scope.</li>
         <li><b><code>arsenal burp</code> from WSL</b>: Burp's listener must be bound to more than loopback.</li>
         <li><b><code>arsenal triage</code> with AI enabled</b>: a decision per engagement, never switched on unasked.</li>
         <li><b>Not a test for</b> SQL injection, SSRF or access control. Those stay manual, by design.</li>
@@ -469,15 +473,16 @@
     <li><b>v1.2.0</b><span>scope hardening</span></li>
     <li><b>v1.3.0</b><span>first run end to end on a real target</span></li>
     <li><b>v1.4.0</b><span>second kind of target: a single-page app</span></li>
-    <li class="now"><b>v1.5.0</b><span>what a tool says about a target<br><em>you are here</em></span></li>
-    <li class="plan"><b>v1.6</b><span>external intelligence: Shodan, Censys, GitHub code search</span></li>
+    <li><b>v1.5.0</b><span>what a tool says about a target</span></li>
+    <li class="now"><b>v1.5.1</b><span>the scope held: where lists are built, and in what a tool does on its own<br><em>you are here</em></span></li>
+    <li class="plan"><b>v1.6</b><span>external intelligence: Shodan, Censys, GitHub code search; the headless crawl held inside the scope</span></li>
     <li class="plan"><b>v1.7</b><span>watch mode: re-runs, diffs, alerts</span></li>
     <li class="plan"><b>v2.0</b><span>AI layer, human in the loop</span></li>
   </ol>
 </section>
 
 <footer>
-  Stated on 12 Dec 2026, from <code>STATUS.md</code> (sections 5 and 7), <code>ROADMAP.md</code> and
+  Stated on 13 Dec 2026, from <code>STATUS.md</code> (sections 5 and 7), <code>ROADMAP.md</code> and
   <code>config/tools.yaml</code>. Hover a tool for why it has its colour.
 </footer>
 

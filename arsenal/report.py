@@ -1,7 +1,10 @@
 """Recon summary report (Markdown + HTML) from the asset store."""
 from __future__ import annotations
 import html
+import re
 from datetime import datetime
+from urllib.parse import urlparse
+from . import parsers
 from .candidates import candidates
 
 
@@ -15,19 +18,104 @@ def _cell(value) -> str:
     return str(value if value is not None else "").replace("|", "/")
 
 
+def _here(eng, rows) -> list:
+    """The rows about addresses the scope covers today. A finding the store holds
+    from before the engagement was narrowed, or one a template matched somewhere
+    that is not the target (13 Dec: under login.microsoftonline.com), is not this
+    engagement's and is not reported."""
+    return [r for r in rows if eng.scope.allows(r["value"].rpartition(" @ ")[2])]
+
+
+# A path that means "look at this before anything else" when it is known on the
+# target, whoever found it — a fuzzer, a crawl, an archive. Two kinds:
+#   - a file or directory that should not be served at all: wherever it sits, known
+#     to exist or only archived;
+#   - an endpoint that is often left open (metrics, a console, a backup): only at
+#     the root of a host, and only when a tool saw it answer. "metrics" is also a
+#     word in an ordinary path of an application (13 Dec: a Salesforce site's
+#     webruntime/log/metrics), and front-end routes that merely sound like them
+#     (/debug, /console) are left out on purpose.
+_SENSITIVE_FILE = re.compile(
+    r"(?:^|/)(?:\.git|\.env|\.svn|\.hg|\.htaccess|\.htpasswd|\.ssh|id_rsa|web\.config|wp-config"
+    r"|phpinfo|server-status|server-info|trace\.axd|elmah\.axd|jmx-console|manager/html"
+    r"|crossdomain\.xml|clientaccesspolicy\.xml)(?:$|/|\.)|\.(?:bak|sql|kdbx|pem|key)$", re.I)
+_SENSITIVE_ROOT = re.compile(
+    r"^/(?:metrics|actuator|swagger|api-docs|openapi\.json|backup|backups|dump)(?:/|$)", re.I)
+_ANSWERS = {200, 401, 403}
+_CREDENTIAL = re.compile(r"credential|secret|token|password|passwd|private key|api.?key", re.I)
+
+
+def _sensitive(rows) -> list:
+    """"(url, status)" of the stored URLs that are sensitive by the rules above."""
+    found = []
+    for r in rows:
+        path = urlparse(r["value"]).path
+        status = r["data"].get("status")
+        if _SENSITIVE_FILE.search(path) or (_SENSITIVE_ROOT.match(path) and status in _ANSWERS):
+            found.append((r["value"], status))
+    return found
+
+
+def _look_first(eng) -> list[str]:
+    """The section "Look at these first": what the run found that is worth a
+    person's attention before the lists, by class. Until 13 Dec a credential
+    disclosure on a production host was one `info` row of 72, between missing
+    headers, and the only way to notice it was to read the table."""
+    def rows(kind):
+        return _here(eng, eng.store.rows(kind))
+
+    bullets = []
+
+    def add(title, items):
+        if items:
+            bullets.append(f"- **{title}** ({len(items)}): "
+                           + ", ".join(f"`{_cell(i)}`" for i in items[:10])
+                           + (f" … {len(items) - 10} more" if len(items) > 10 else ""))
+
+    add("Vulnerabilities (nuclei)", [f"{r['data'].get('severity', '?')}: {r['value']}" for r in _sev_order(rows("vuln"))])
+    exposures = [r for r in rows("info") if r["data"].get("class") == "exposures"]
+    is_credential = lambda r: bool(_CREDENTIAL.search(r["value"] + str(r["data"].get("tags") or "")))
+    add("Exposed credentials and files (nuclei)",
+        [r["value"] for r in sorted(exposures, key=lambda r: not is_credential(r))])
+    add("Directory listings", [r["value"] for r in rows("listing")])
+    add("Secrets in code", [r["value"] for r in rows("secret")])
+    add("XSS (dalfox)", [r["value"] for r in _sev_order(rows("xss"))])
+    add("Subdomain takeovers (dnsReaper)", [r["value"] for r in rows("takeover")])
+    add("Sensitive paths", [f"{url} ({status})" for url, status in _sensitive(rows("url"))])
+    if not bullets:
+        return ["## Look at these first", "",
+                "Nothing of the kind was found: no vulnerability, no exposure, no directory "
+                "listing, no secret, and no sensitive path among the addresses known.", ""]
+    return ["## Look at these first", "",
+            "By class, what is worth a person's attention before the lists below. "
+            "Each is in its own section as well.", ""] + bullets + [""]
+
+
 def build_markdown(eng) -> str:
     c = eng.store.counts()
     # the profile the stages were actually run with — not the one this command happened
     # to be invoked with (`arsenal report` on its own defaults to standard)
     profile = eng.store.get_meta("profile") or eng.profile_name
     L = [f"# Recon summary — {eng.name}", "",
-         f"_Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · profile: {profile}_",
-         "", "## Asset counts", ""]
-    for kind in ("subdomain", "resolved", "ip", "cidr", "port", "live", "service", "url", "endpoint",
+         f"_Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · profile: {profile}_", ""]
+    L += _look_first(eng)
+    L += ["## Asset counts", ""]
+    for kind in ("subdomain", "resolved", "ip", "cidr", "port", "live", "redirect", "service", "url", "endpoint",
                  "param", "tech", "waf", "secret", "vuln", "info", "xss", "takeover", "listing",
                  "email"):
         if kind in c:
             L.append(f"- **{kind}**: {c[kind]}")
+    # redirects: where an address sends the browser, and whether arsenal went there
+    redirects = eng.store.rows("redirect")
+    if redirects:
+        L += ["", "## Redirects", "",
+              "Where an address sends the browser. A target the scope covers was asked once "
+              "more and is a live host of its own; one it does not cover was not asked for.", "",
+              "| From | Status | To | Followed |", "| --- | --- | --- | --- |"]
+        for r in redirects[:200]:
+            to = r["data"].get("location") or ""
+            L.append(f"| `{r['value']}` | {r['data'].get('status', '')} | `{_cell(to)}` | "
+                     f"{'yes' if eng.scope.allows(to) else 'no: outside the scope'} |")
     # live hosts table
     live = eng.store.rows("live")
     if live:
@@ -50,7 +138,7 @@ def build_markdown(eng) -> str:
         for host, names in list(by_host.items())[:100]:
             L.append(f"- {host}: {', '.join(sorted(set(names)))}")
     # directory listings: a server showing files it was not meant to serve
-    listings = eng.store.rows("listing")
+    listings = _here(eng, eng.store.rows("listing"))
     if listings:
         L += ["", "## Directory listings", "",
               "Paths that list their directory, with what they link to. Nothing here was "
@@ -61,7 +149,7 @@ def build_markdown(eng) -> str:
             L.append(f"| `{r['value']}` | {_cell(d.get('title'))} | "
                      f"{_cell(', '.join(d.get('entries') or []))} |")
     # subdomain takeovers
-    takeovers = eng.store.rows("takeover")
+    takeovers = _here(eng, eng.store.rows("takeover"))
     if takeovers:
         L += ["", "## Subdomain takeovers (dnsReaper)", "",
               "| Host | Points at | Confidence | What dnsReaper saw |", "| --- | --- | --- | --- |"]
@@ -70,7 +158,7 @@ def build_markdown(eng) -> str:
             L.append(f"| {r['value']} | {_cell(d.get('service'))} | {_cell(d.get('confidence'))} | "
                      f"{_cell((d.get('info') or '')[:160])} |")
     # vulns
-    vulns = _sev_order(eng.store.rows("vuln"))
+    vulns = _sev_order(_here(eng, eng.store.rows("vuln")))
     if vulns:
         L += ["", "## Nuclei findings", "", "| Severity | Finding | Template |",
               "| --- | --- | --- |"]
@@ -78,7 +166,7 @@ def build_markdown(eng) -> str:
             d = r["data"]
             L.append(f"| {d.get('severity','?')} | {r['value'][:80]} | {d.get('template','')} |")
     # informational findings: kept since v1.5, sorted by class
-    info = sorted(eng.store.rows("info"),
+    info = sorted(_here(eng, eng.store.rows("info")),
                   key=lambda r: (r["data"].get("class") or "zz", r["value"]))
     if info:
         L += ["", "## Informational findings (nuclei)", "",
@@ -95,7 +183,7 @@ def build_markdown(eng) -> str:
             L.append(f"| {_cell(d.get('class'))} | {_cell(label)} | {_cell(host)} | `{_cell(where)}` | "
                      f"{_cell(detail[:100])} |")
     # XSS findings (dalfox)
-    xss = _sev_order(eng.store.rows("xss"))
+    xss = _sev_order(_here(eng, eng.store.rows("xss")))
     if xss:
         L += ["", "## XSS findings (dalfox)", "", "| Severity | Param | Evidence | PoC |",
               "| --- | --- | --- | --- |"]
@@ -160,6 +248,9 @@ pre{{white-space:pre-wrap;background:#f6f8fa;padding:1rem;border-radius:8px}}
 
 
 def write_report(eng):
+    # first what a report must not carry: what a nuclei finding extracted, in rows
+    # an earlier version of arsenal stored as it came
+    parsers.redact_extracted(eng)
     md = build_markdown(eng)
     (eng.dir / "recon_report.md").write_text(md, encoding="utf-8")
     (eng.dir / "recon_report.html").write_text(

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from arsenal import parsers
 from arsenal.runner import Runner
+from arsenal.store import Store
 
 
 def _parse(fn, text: str):
@@ -203,15 +204,119 @@ class TestNuclei(unittest.TestCase):
         self.assertEqual(len(_parse(parsers.nuclei, text)), 1)
 
 
+class TestNucleiExtracted(unittest.TestCase):
+    """What a finding extracts never enters the store as it is. On 13 Dec a credential
+    disclosure on a production host extracted `API_key="<a key>"`, and the key stood
+    in the store and in the report. The line below is that one, with a made-up key
+    of the same shape."""
+
+    HOST = "https://motocompacto.honda.com"
+    KEY = "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"
+
+    def _extracted(self, *values):
+        line = _nuclei_line("http/exposures/credentials-disclosure", "Credentials Disclosure Check", "unknown",
+                            ["exposure", "config", "file", "credential"], self.HOST, self.HOST + "/",
+                            **{"extracted-results": list(values)})
+        (kind, _, data), = _parse(parsers.nuclei, line)
+        return kind, data
+
+    def test_a_key_with_its_name_keeps_the_name_and_not_the_key(self):
+        kind, data = self._extracted(f'API_key="{self.KEY}"')
+        self.assertEqual((kind, data["extracted"]), ("info", ["API_key=<value not stored>"]))
+        self.assertNotIn(self.KEY, str(data))
+
+    def test_a_bare_key_a_jwt_and_a_digest_are_not_stored(self):
+        for bare in (self.KEY, "ghp_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8", "AKIAIOSFODNN7EXAMPLE",
+                     "sk_live_4eC39HqLyjWDarjtT1zdp7dc", "11111111-2222-3333-4444-555555555555",
+                     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop"):
+            self.assertEqual(parsers._redacted(bare), "<value not stored>", bare)
+
+    def test_a_fact_keeps_its_value(self):
+        # a cookie name, a bucket, a service, a version: what the exposures and
+        # technology templates extract from a page
+        for fact in ("ak_bmsc", "_abck", "JSESSIONID", "my-bucket", "Amazon S3", "nginx", "1.21.6"):
+            self.assertEqual(parsers._redacted(fact), fact)
+        for name, value in (("server", "nginx"), ("version", "1.21.6"), ("bucket", "assets")):
+            self.assertEqual(parsers._redacted(f"{name}={value}"), f"{name}={value}")
+
+    def test_a_value_is_not_stored_when_its_name_says_credential(self):
+        # whatever the value looks like
+        for item in ("password=hunter2", "api_key=short", "token=abc", "client_secret=x", "session=1"):
+            self.assertEqual(parsers._redacted(item), item.split("=", 1)[0] + "=<value not stored>", item)
+
+    def test_what_an_earlier_version_stored_is_taken_out_of_the_store(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = type("Eng", (), {"store": Store(Path(d) / "a.db")})()
+            for kind, value, data in [
+                ("info", "Credentials Disclosure Check @ " + self.HOST,
+                 {"severity": "unknown", "template": "credentials-disclosure", "matched": self.HOST + "/",
+                  "extracted": ['API_key="' + self.KEY + '"']}),
+                ("info", "Microsoft Entra ID Tenant ID - Detect @ https://login.microsoftonline.com:443",
+                 {"severity": "info", "template": "azure-domain-tenant", "extracted": ["11111111-2222-3333-4444-555555555555"]}),
+                ("tech", "akamai @ " + self.HOST, {"severity": "info", "template": "waf-detect", "extracted": []}),
+                ("info", "kept @ " + self.HOST, {"severity": "info", "template": "x", "extracted": ["a-bucket"]}),
+            ]:
+                eng.store.add(kind, value, "nuclei", data)
+            # a row of another tool with the same key is not touched
+            eng.store.add("info", "other @ " + self.HOST, "other", {"extracted": ["raw=value-of-20-characters"]})
+            self.assertEqual(parsers.redact_extracted(eng), 2)
+            rows = {r["value"]: r for r in eng.store.rows("info") + eng.store.rows("tech")}
+            self.assertEqual(rows["Credentials Disclosure Check @ " + self.HOST]["data"]["extracted"],
+                             ["API_key=<value not stored>"])
+            self.assertEqual(rows["Credentials Disclosure Check @ " + self.HOST]["tools"], ["nuclei"])
+            self.assertEqual(rows["Credentials Disclosure Check @ " + self.HOST]["data"]["template"],
+                             "credentials-disclosure")                       # the rest of the row stays
+            self.assertEqual(rows["kept @ " + self.HOST]["data"]["extracted"], ["a-bucket"])
+            self.assertEqual(rows["other @ " + self.HOST]["data"]["extracted"], ["raw=value-of-20-characters"])
+            self.assertNotIn(self.KEY, str(rows))
+            self.assertEqual(parsers.redact_extracted(eng), 0)                  # nothing left to do
+
+
 class TestHttpx(unittest.TestCase):
     """httpx reports the bare host and host:80 as two URLs; they are one host."""
 
     def test_default_port_is_stripped(self):
         rows = 'http://target.com:80\nhttp://target.com\nhttps://target.com:443/x\nhttp://target.com:8080'
-        urls = [v for k, v, _ in _parse(parsers.httpx, "\n".join(
-            '{"url": "%s", "status_code": 200}' % u for u in rows.splitlines()))]
-        self.assertEqual(urls, ["http://target.com", "http://target.com",
-                                "https://target.com/x", "http://target.com:8080"])
+        parsed = _parse(parsers.httpx, "\n".join(
+            '{"url": "%s", "status_code": 200}' % u for u in rows.splitlines()))
+        self.assertEqual([(k, v) for k, v, _ in parsed], [
+            ("live", "http://target.com"), ("live", "http://target.com"),
+            ("live", "https://target.com"),                      # a live host is an origin
+            ("live", "http://target.com:8080")])
+        self.assertEqual([d.get("at") for _, _, d in parsed],
+                         [None, None, "https://target.com/x", None])
+
+
+class TestHttpxRedirects(unittest.TestCase):
+    """httpx v1.13.0 without `-fr`, on a local server that redirects to itself and to
+    a second one (13 Dec): `location` is what it answered with, relative or absolute.
+    A redirect is reported as one, not as a live host."""
+
+    SAME = '{"input": "http://127.0.0.1:43353/s", "url": "http://127.0.0.1:43353/s", "location": "/final", ' \
+           '"status_code": 301, "scheme": "http", "port": "43353", "host": "127.0.0.1", "failed": false}'
+    OTHER = ('{"input": "http://127.0.0.1:43353", "url": "http://127.0.0.1:43353", '
+             '"location": "http://127.0.0.1:46675/api/root", "status_code": 302, "scheme": "http", '
+             '"port": "43353", "host": "127.0.0.1", "failed": false}')
+    PAGE = ('{"input": "http://127.0.0.1:46675/api/root", "url": "http://127.0.0.1:46675/api/root", '
+            '"status_code": 200, "title": "page /api/root", "webserver": "nginx", "failed": false}')
+
+    def test_a_redirect_is_reported_with_the_address_it_points_at(self):
+        self.assertEqual(_parse(parsers.httpx, self.SAME + "\n" + self.OTHER), [
+            ("redirect", "http://127.0.0.1:43353/s",
+             {"status": 301, "location": "http://127.0.0.1:43353/final"}),
+            ("redirect", "http://127.0.0.1:43353",
+             {"status": 302, "location": "http://127.0.0.1:46675/api/root"})])
+
+    def test_the_page_at_the_end_of_a_redirect_makes_its_origin_live(self):
+        (kind, value, data), = _parse(parsers.httpx, self.PAGE)
+        self.assertEqual(kind, "live")
+        self.assertEqual(value, "http://127.0.0.1:46675")        # not …/api/root: a host, not a page
+        self.assertEqual((data["at"], data["title"], data["webserver"]),
+                         ("http://127.0.0.1:46675/api/root", "page /api/root", "nginx"))
+
+    def test_no_location_no_redirect(self):
+        line = '{"url": "http://target.com", "status_code": 301}'
+        self.assertEqual([k for k, _, _ in _parse(parsers.httpx, line)], ["live"])
 
 
 class TestNmap(unittest.TestCase):

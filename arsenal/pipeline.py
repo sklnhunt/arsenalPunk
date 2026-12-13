@@ -19,7 +19,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 from . import web
 from .candidates import (CONTROL, JUNK, TRANSPORT, crawl_seeds, plausible_endpoint_path)
-from .parsers import _NUCLEI_VULN
+from .parsers import _NUCLEI_VULN, _strip_default_port
 from .scope import Scope
 
 STAGES = ["passive", "active", "crawl", "discover", "scan"]
@@ -112,6 +112,19 @@ def _target_down(eng, target=None) -> str | None:
         if i + 1 < _ALIVE_TRIES:
             time.sleep(_ALIVE_WAIT)
     return ", ".join(sorted({urlparse(u).netloc for u in urls}))
+
+
+def _live(eng, log=None) -> list[str]:
+    """The live hosts a stage may work on: those of the store that the scope allows
+    today. A host the scope no longer covers — the engagement was narrowed after
+    the active stage — is left alone, and said so once."""
+    live = eng.store.values("live")
+    kept = eng.scope.in_scope(live)
+    left = [u for u in live if u not in set(kept)]
+    if log is not None and left:
+        log(f"left alone: {len(left)} live host(s) outside the scope: "
+            + ", ".join(_plain(u) for u in left[:5]) + (", …" if len(left) > 5 else ""))
+    return kept
 
 
 # What a tool says on stderr when it failed — as against what several of them print
@@ -590,11 +603,71 @@ def active(eng, log):
     hx = eng.out("httpx.out")
     res, msg = _run_tool(eng, "httpx", _cmd(eng, "httpx"),
                          {"infile": str(probe_in), "outfile": str(hx)})
-    if msg: log(msg)
+    if msg:
+        log(msg)
     else:
         k, dr = eng.ingest("httpx", hx); log(f"httpx: +{k} live web hosts ({dr} dropped)")
-    if not eng.store.values("live"):
+        _follow_redirects(eng, log)
+    if not _live(eng):
         return "no live web hosts, so the target was never reached (see the warnings above)"
+
+
+# ---------------- redirects ----------------
+# How often a redirect may lead to another one before the stage stops following: a
+# loop of redirects is a loop, whatever the scope says.
+_REDIRECT_ROUNDS = 3
+
+
+def _origin(url: str) -> str:
+    """scheme://host[:port] of a URL, without the default port."""
+    p = urlparse(url)
+    return _strip_default_port(f"{p.scheme}://{p.netloc}")
+
+
+def _follow_redirects(eng, log) -> None:
+    """A redirect is followed where the scope allows the address it points at, and
+    only there. httpx no longer follows any itself (tools.yaml): it followed every
+    one silently, to the https of a site already probed on http — two live hosts
+    for one — and to hosts the scope did not cover.
+    The address is asked once more and becomes a live host of its own: a front end
+    on one name and its API on another is how an application is usually built, and
+    until now the API host was never recorded, so no stage ever looked at it.
+    An address the scope does not cover is not asked for, and is said: it belongs
+    in scope.yaml if the programme allows it.
+    An origin that is live already is not asked for again: a redirect to it only
+    says what it is. One that redirects inside itself is followed, so the origin is
+    recorded as live with the page it lands on."""
+    live = {_origin(u) for u in eng.store.values("live")}
+    followed, said = set(), set()      # each address is asked once, each refusal said once
+    for round_ in range(_REDIRECT_ROUNDS):
+        targets = []
+        for r in eng.store.rows("redirect"):
+            to = r["data"].get("location") or ""
+            if not to.startswith(("http://", "https://")) or to in followed:
+                continue
+            where = _origin(to)
+            if not eng.scope.allows(to):
+                if where not in said:
+                    said.add(where)
+                    log(f"httpx: {r['value']} redirects to {where}, which the scope does not cover: "
+                        f"not followed. Add it to scope.yaml if the programme allows it")
+            elif where == _origin(r["value"]) or where not in live:
+                followed.add(to)
+                targets.append(to)
+        if not targets:
+            break
+        log(f"httpx: following {len(targets)} redirect(s) the scope allows")
+        infile = eng.out(f"_httpx_redirects_{round_ + 1}.txt")
+        infile.write_text("\n".join(targets))
+        hx = eng.out(f"httpx_redirects_{round_ + 1}.out")
+        res, msg = _run_tool(eng, "httpx", _cmd(eng, "httpx"),
+                             {"infile": str(infile), "outfile": str(hx), "target": targets[0]})
+        if msg:
+            log(msg)
+            break
+        k, _ = eng.ingest("httpx", hx)
+        live |= {_origin(u) for u in eng.store.values("live")}
+        log(f"httpx: +{k} live web host(s) behind redirects")
 
 
 def _nmap_from_naabu(eng, log):
@@ -642,9 +715,15 @@ def _fetch_scripts(eng, log, urls: list[str]) -> dict[str, Path]:
     many passes run, a pass can be run again without touching the target, and the
     scripts stay on disk for the tester. (Before, every pass fetched every file
     itself, with no rate limit.) A file is fetched once per engagement: delete
-    `recon/js/` to fetch it afresh."""
+    `recon/js/` to fetch it afresh.
+    "In scope" is decided here as well as by whoever built the list: this one
+    promised it and did not (13 Dec)."""
     folder = eng.dir / "recon" / "js"
     folder.mkdir(parents=True, exist_ok=True)
+    distinct = set(urls)
+    urls = eng.scope.in_scope(urls)
+    if len(distinct) > len(urls):
+        log(f"scripts: {len(distinct) - len(urls)} address(es) outside the scope are not asked for")
     files = {u: folder / _script_name(u) for u in urls}
     todo = [u for u in urls if not files[u].exists()]
     if todo and eng.runner.dry_run:
@@ -681,7 +760,7 @@ def _fetch_scripts(eng, log, urls: list[str]) -> dict[str, Path]:
 
 
 def crawl(eng, log):
-    live = eng.store.values("live")
+    live = _live(eng, log)
     if not live:
         log("crawl: no live hosts (run active first)")
         return "no live hosts to crawl (run the active stage first)"
@@ -707,8 +786,14 @@ def crawl(eng, log):
     passes = [t for t in JS_PASSES if _wanted(eng, t)]
     if not passes:
         return
+    # every script the store knows of — and only those the scope allows: the store
+    # holds what was in scope when it was filed (13 Dec: 171 addresses of four hosts
+    # an engagement narrowed to a fifth went for download from here)
     urls = eng.store.values("url") + eng.store.values("live")
-    scripts = sorted({u.split("?")[0] for u in urls if u.split("?")[0].endswith(".js")})
+    allowed = eng.scope.in_scope(urls)
+    if len(allowed) < len(set(urls)):
+        log(f"js analysis: {len(set(urls)) - len(allowed)} address(es) outside the scope are left out")
+    scripts = sorted({u.split("?")[0] for u in allowed if u.split("?")[0].endswith(".js")})
     if not scripts:
         log("js analysis: no .js urls found yet")
         return
@@ -819,7 +904,7 @@ def _listings(eng, log):
     listing shows is asked as well.
     A fuzzer cannot do this. It proves that a path answers, and on Juice Shop /ftp
     answered like two dozen other paths while being the one that shows its files."""
-    live = eng.store.values("live")
+    live = _live(eng, log)
     queue = collections.deque(_listing_candidates(eng, live))
     if not queue:
         log("listings: no directory-like paths known yet")
@@ -873,7 +958,7 @@ def _listings(eng, log):
 
 # ---------------- discover ----------------
 def discover(eng, log):
-    live = eng.store.values("live")
+    live = _live(eng, log)
     if not live:
         log("discover: no live hosts")
         return "no live hosts to discover content on (run the active stage first)"
@@ -956,7 +1041,7 @@ def discover(eng, log):
 
 # ---------------- scan ----------------
 def scan(eng, log):
-    live = eng.store.values("live")
+    live = _live(eng, log)
     if not live:
         log("scan: no live hosts")
         return "no live hosts to scan (run the active stage first)"
@@ -968,6 +1053,7 @@ def scan(eng, log):
         nargs = nuclei_args(eng)
     except ValueError as e:
         return str(e)        # the stage fails with the reason instead of running a half set
+    _say_leaving(eng, log)
     nz = eng.out("nuclei.out")
     res, msg = _run_tool(eng, "nuclei", _cmd(eng, "nuclei"),
                          {"infile": str(live_file), "outfile": str(nz), "nuclei_args": nargs},
@@ -976,20 +1062,36 @@ def scan(eng, log):
         log(msg)
     else:
         from . import parsers
-        fresh = list(parsers.parse("nuclei", nz))
-        old = _bring_old_rows_up_to_date(eng, fresh)
+        # a dry run leaves the store alone entirely: what is in recon/ is an earlier
+        # run's, and neither is it filed nor are old rows brought up to date
+        dry = bool(eng.runner.dry_run)
+        fresh = [] if dry else list(parsers.parse("nuclei", nz))
+        old = 0 if dry else _bring_old_rows_up_to_date(eng, fresh)
         if old:
             log(f"nuclei: {old} row(s) from an earlier version of arsenal brought up to date "
                 f"(until v1.5 every nuclei finding was stored as a vulnerability)")
-        k, _ = eng.ingest("nuclei", nz)
-        kinds = collections.Counter(kind for kind, _, _ in fresh)
+        k, out_of_scope = eng.ingest("nuclei", nz)
+        quiet = 0 if dry else parsers.redact_extracted(eng)
+        if quiet:
+            log(f"nuclei: {quiet} row(s) stored by an earlier version of arsenal no longer hold what "
+                f"they extracted (the values are in recon/nuclei.out)")
+        # what was stored, by kind: a finding from outside the scope is not among them
+        kinds = collections.Counter(kind for kind, _, data in fresh
+                                    if not data.get("matched") or eng.scope.allows(data["matched"]))
         # what nuclei counted: with `-silent`, its progress line is the only word on
-        # requests that failed — a target that is rate-limiting or dropping the scanner
+        # requests that failed — a target that is rate-limiting or dropping the scanner.
+        # It is nuclei's own count, and more than the target receives: on 13 Dec it read
+        # 36 a second under a ceiling of 30, and a local server with the same templates
+        # and answers that take 250 ms received 26. The share that failed is what it is
+        # good for, so the line says whose count it is: divided by the time, it is not
+        # the rate.
         errors = int((res.get("stats") or {}).get("errors") or 0)
-        note = f" — {errors} error(s) on {res['stats']['requests']} request(s)" if errors else ""
+        note = (f" — {errors} error(s) on {res['stats']['requests']} request(s) by nuclei's count"
+                if errors else "")
+        dropped = f" ({out_of_scope} outside the scope dropped)" if out_of_scope else ""
         log(f"nuclei: +{k} finding(s) on {len(live)} host(s): "
             + (", ".join(f"{n} {kind}" for kind, n in sorted(kinds.items())) or "nothing")
-            + note + f" [{nuclei_set_label(eng)}]")
+            + dropped + note + f" [{nuclei_set_label(eng)}]")
         if k and _failed_requests(res.get("stats")):
             # with nothing found, _run_tool has already said why that means little
             _warn("nuclei", f"{_failed_requests(res['stats'])}: the scan is incomplete. Look at the "
@@ -1011,6 +1113,25 @@ def scan(eng, log):
             k, _ = eng.ingest("dalfox", dz); log(f"dalfox: +{k} XSS findings on {len(cand)} endpoint(s)")
     else:
         log("dalfox: no parameterised endpoints to test")
+
+
+def _say_leaving(eng, log):
+    """Name the templates of the set that are not run because they send a request to
+    another host, and where their list is; say when there was nothing to read."""
+    if not _nuclei_templates_root():
+        _warn("nuclei", "no templates directory was found, so none could be checked for the "
+                        "requests it sends to another host")
+        return
+    leaving = nuclei_leaving(eng, *nuclei_selection(eng))
+    if not leaving:
+        return
+    hosts = sorted({h for hs in leaving.values() for h in hs})
+    if not eng.runner.dry_run:
+        eng.out("nuclei_left_out.txt").write_text(
+            "".join(f"{t}\t{', '.join(hs)}\n" for t, hs in sorted(leaving.items())), encoding="utf-8")
+    log(f"nuclei: {len(leaving)} template(s) of the set are not run: they send a request to "
+        f"another host ({', '.join(hosts[:5])}{', …' if len(hosts) > 5 else ''}). "
+        + ("The list: recon/nuclei_left_out.txt" if not eng.runner.dry_run else "(dry-run)"))
 
 
 def _nuclei_today(value: str, data: dict):
@@ -1084,13 +1205,13 @@ def nuclei_args(eng) -> str:
     """nuclei's template selection as command-line arguments. A profile without a
     `nuclei:` section gets nuclei's automatic mode, which decides by what it detects
     on the target: on a deliberately vulnerable application that ran 3 of 11,734
-    templates in 53 s and named the product and nothing else."""
+    templates in 53 s and named the product and nothing else.
+    The templates that send a request to another host are left out (nuclei_leaving)."""
     templates, exclude = nuclei_selection(eng)
-    if not templates:
-        return "-as"
-    args = ["-t", ",".join(templates)]
-    if exclude:
-        args += ["-et", ",".join(exclude)]
+    args = ["-as"] if not templates else ["-t", ",".join(templates)]
+    left_out = sorted(nuclei_leaving(eng, templates, exclude))
+    if exclude or left_out:
+        args += ["-et", ",".join(exclude + left_out)]
     return " ".join(args)
 
 
@@ -1100,6 +1221,113 @@ def nuclei_set_label(eng) -> str:
     if not templates:
         return "automatic mode"
     return " + ".join(templates) + (f", minus {', '.join(exclude)}" if exclude else "")
+
+
+# ---------------- templates that send a request to another host ----------------
+# A template is pointed at the target, and a few hundred of the shipped ones ask
+# somebody else. Two ways:
+#   @Host: https://slack.com:443          on a raw request — and the request goes
+#                                        there, with a token found on the target
+#                                        (exposures/tokens/*: Slack, GitHub, Stripe…)
+#   path:                                an absolute URL: a WHOIS lookup, a tenant
+#     - https://www.rdap.net/domain/…     lookup at Microsoft (13 Dec: one request to
+#                                        login.microsoftonline.com, and the finding
+#                                        was stored under that host)
+# The scope guard sees the hosts it hands to nuclei and nothing a template does
+# with them, so these are found here, from the templates themselves, every run.
+_AT_HOST = re.compile(r"^[ \t]*@Host:[ \t]*(\S+)", re.M)
+_PATH_KEY = re.compile(r"^([ \t]*(?:-[ \t]+)?)(?:path):[ \t]*(.*)$", re.I)
+_ABSOLUTE_URL = re.compile(r"[\"']?(https?://[A-Za-z0-9.\-]+)")
+_SCHEME = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.I)
+
+
+def _literal_host(value: str) -> str | None:
+    """The host of an absolute URL that is written out — not {{BaseURL}}, which
+    starts with a brace; None when the entry is anything else."""
+    m = _ABSOLUTE_URL.match(value.lstrip())
+    if not m:
+        return None
+    host = m.group(1).split("://", 1)[1]
+    return None if host.startswith("{{") else host.lower()
+
+
+def _other_hosts(text: str) -> list[str]:
+    """The hosts this template's requests go to other than the target's: sorted, once
+    each. `{{Hostname}}`, `{{Host}}:9780` and `http://{{Host}}:8081` are the target's
+    own name and port, and so are not on the list.
+    The `path:` entries are read line by line, with their indentation: a list item
+    under a `path:` key, to the first line that is back at the key's own depth. A
+    reference (`reference: - https://…`) is not under one."""
+    hosts = set()
+    for m in _AT_HOST.finditer(text):
+        rest = re.sub(r"\{\{[^}]*\}\}", "", m.group(1))         # the target's own name, as a variable
+        rest = _SCHEME.sub("", rest).split("/")[0].split("?")[0]
+        rest = rest.split(":")[0].strip("[]").rstrip(".")
+        if rest:
+            hosts.add(rest.lower())
+    in_paths, indent = False, 0
+    for line in text.splitlines():
+        key = _PATH_KEY.match(line)
+        if key:                                   # the key that opens a block, or the next one
+            in_paths, indent = True, len(key.group(1))
+            host = _literal_host(key.group(2).lstrip("["))
+            if host:
+                hosts.add(host)
+            continue
+        if not in_paths:
+            continue
+        body = line.lstrip()
+        if not body or body.startswith("#"):
+            continue
+        if len(line) - len(body) <= indent:       # the block is over: this line is the next key
+            in_paths = False
+            continue
+        host = _literal_host(re.sub(r"^-[ \t]*", "", body))
+        if host:
+            hosts.add(host)
+    return sorted(hosts)
+
+
+def nuclei_leaving(eng, templates: list[str], exclude: list[str]) -> dict[str, list[str]]:
+    """{template: [other hosts]} for the templates of the profile's selection that
+    send a request to a host other than the target's. In automatic mode, where
+    nuclei picks from everything it detects, all of http/ is read.
+    Empty when the templates directory cannot be found — and the stage says so
+    (scan). A template that cannot be named on a command line fails the stage
+    instead of running: its file name is not of the shape nuclei_selection accepts.
+    Read once per engagement: the same templates are named by the command, by the
+    log and by `arsenal doctor`."""
+    root = _nuclei_templates_root()
+    if not root:
+        return {}
+    templates = templates or (["http"] if (root / "http").is_dir() else [])
+    key = (tuple(templates), tuple(exclude), str(root))
+    if getattr(eng, "_leaving", None) and eng._leaving[0] == key:
+        return eng._leaving[1]
+    leaving = {}
+    for name in templates:
+        base = root / name
+        files = []
+        if base.is_file():
+            files = [base]
+        elif base.is_dir():
+            files = sorted(p for p in base.rglob("*") if p.suffix in (".yaml", ".yml"))
+        for p in files:
+            rel = p.relative_to(root).as_posix()
+            if any(rel == x or rel.startswith(x + "/") for x in exclude):
+                continue                # left out already: not counted twice
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            hosts = _other_hosts(text)
+            if hosts:
+                if not _NUCLEI_NAME.fullmatch(rel):
+                    raise ValueError(f"template {rel!r} sends a request to another host, and its file "
+                                     f"name cannot be given to nuclei")
+                leaving[rel] = hosts
+    eng._leaving = (key, leaving)
+    return leaving
 
 
 # ---------------- narrowing a run to some tools ----------------
@@ -1176,13 +1404,19 @@ def run_stage(eng, stage: str, log, force: bool = False) -> bool:
     if eng.store.stage_status(stage) == "running":
         log(f"[{stage}] the last run did not finish (stopped or killed); running it again")
     selected = getattr(eng, "selected", None)
+    # A dry run writes nothing to the engagement: no stage is marked running, done
+    # or failed, and the profile is not recorded. Until 13 Dec it marked the stage
+    # `done` like any other, and the real run that followed skipped it — the
+    # stealth engagement's passive stage on honda.com.
+    dry = bool(eng.runner.dry_run)
     # A stage run with --tool is not the stage. Marked `done`, the next full run would
     # skip it, and with it every tool that did not run (found on 11 Dec, while this
     # was being documented). It is left as it was, and says so.
     whole = was_done or _is_the_whole_stage(eng, stage, selected)
-    if whole:
+    if whole and not dry:
         eng.store.mark_stage(stage, "running")
-    eng.store.set_meta("profile", eng.profile_name)   # what the report should state
+    if not dry:
+        eng.store.set_meta("profile", eng.profile_name)   # what the report should state
     log(f"=== stage: {stage} ({eng.profile_name}) ===")
     stage_log = log
     if selected is not None:
@@ -1193,10 +1427,13 @@ def run_stage(eng, stage: str, log, force: bool = False) -> bool:
         if reason:
             # Finished without an exception but with nothing to show for it. Marking it
             # `done` would make resume skip it forever, so it stays failed until --force.
-            eng.store.mark_stage(stage, "failed")
+            if not dry:
+                eng.store.mark_stage(stage, "failed")
             log(f"[red]\\[{stage}] FAILED:[/red] {_plain(reason)}")
             return False
-        if whole:
+        if dry:
+            log(f"\\[{stage}] dry run: nothing was run and nothing was stored")
+        elif whole:
             eng.store.mark_stage(stage, "done")
         else:
             log(f"\\[{stage}] not marked done: only {', '.join(sorted(selected))} of its tools ran. "
@@ -1205,13 +1442,15 @@ def run_stage(eng, stage: str, log, force: bool = False) -> bool:
         # Nothing more is sent to a target that has stopped answering. The stage stays
         # `failed`, so the next run does not skip it and --force runs it again once
         # somebody has looked at the target.
-        eng.store.mark_stage(stage, "failed")
+        if not dry:
+            eng.store.mark_stage(stage, "failed")
         log(f"[red]\\[{stage}] STOPPED:[/red] {_plain(e)} no longer accepts connections. "
             f"Nothing more was sent to it. Look at the target before re-running this "
             f"stage with --force.")
         return False
     except Exception as e:  # noqa: BLE001
-        eng.store.mark_stage(stage, "failed")
+        if not dry:
+            eng.store.mark_stage(stage, "failed")
         log(f"[{stage}] ERROR: {e}")
         raise
     return True

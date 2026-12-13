@@ -5,7 +5,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from .candidates import JUNK, STATIC_EXT
 
@@ -80,15 +80,31 @@ def _strip_default_port(url: str) -> str:
 
 
 def httpx(path: Path):
+    """httpx v1.13.0 `-json -sc -title -location`: one object per address that
+    answered. A live host is an origin — scheme, host, port — whatever path
+    answered (`at` says which).
+    A redirect is not a host. It is one row of kind `redirect` with the address it
+    points at, made absolute, and the active stage decides whether to go there
+    (pipeline._follow_redirects). Until 13 Dec `-fr` had httpx follow every redirect
+    itself, silently: to the https of a site already probed on http — two live hosts
+    for one — and to hosts the scope did not cover (shapes from httpx on a local
+    server that redirects to itself and to a second one)."""
     for obj in _json_lines(path):
         url = _strip_default_port(obj.get("url") or "")
         if not url:
             continue
-        yield ("live", url, {
-            "status": obj.get("status_code"), "title": obj.get("title"),
+        status = obj.get("status_code")
+        if isinstance(status, int) and 300 <= status < 400 and obj.get("location"):
+            yield ("redirect", url, {"status": status,
+                                     "location": urljoin(url.rstrip("/") + "/", obj["location"])})
+            continue
+        p = urlparse(url)
+        yield ("live", f"{p.scheme}://{p.netloc}", {
+            "status": status, "title": obj.get("title"),
             "tech": obj.get("tech") or obj.get("technologies") or [],
             "webserver": obj.get("webserver"), "cdn": obj.get("cdn_name") or obj.get("cdn"),
             "favicon": obj.get("favicon"), "host": obj.get("host"),
+            "at": None if (p.path or "/") == "/" and not p.query else url,
         })
 
 
@@ -301,6 +317,52 @@ def arjun(path: Path):
 _NUCLEI_VULN = frozenset(("critical", "high", "medium", "low"))
 
 
+# What a finding extracts is as often a secret as a fact: on 13 Dec a credential
+# disclosure on a production target put an API key into a store and a report, where
+# trufflehog's and jsluice's never went. As with those, the store and the report get
+# what the value is called and where it is; the value itself stays in recon/nuclei.out
+# for whoever tests it.
+_REDACTED = "<value not stored>"
+_SECRET_SHAPED = (
+    re.compile(r"^(?:sk|rk|pk)[-_]|^AKIA|^ASIA|^gh[pousr]_|^github_pat_|^xox[baprs]-|^AIza"
+               r"|^ya29\.|^eyJ|^hf_|^SG\.|^key-"),                      # by how a key starts
+    re.compile(r"^[A-Za-z0-9+/_\-.=]{20,}$"),                            # one unbroken run
+    re.compile(r"^(?:[A-Za-z0-9]{3,}[-_.]){3,}[A-Za-z0-9]{3,}$"),        # blocks: XXXXX-XXXXX-…
+    re.compile(r"^(?=[A-Za-z0-9+/=_\-.]*\d)(?=[A-Za-z0-9+/=_\-.]*[A-Za-z])[A-Za-z0-9+/=_\-.]{16,}$"),
+)
+_CREDENTIAL_NAME = re.compile(
+    r"key|token|secret|passw|pwd|auth|cred|sign|sess|cookie|bearer|api|cert|private", re.I)
+
+
+def _secret_shaped(value: str) -> bool:
+    value = value.strip().strip("\"'")
+    return any(p.search(value) for p in _SECRET_SHAPED)
+
+
+def _redacted(item) -> str:
+    """"API_key="<the key>" → "API_key=<value not stored>"; a bare value that is shaped
+    like a key → "<value not stored>". A bare name — a cookie, a bucket, a service —
+    is a fact and stays."""
+    item = str(item)
+    name, sep, value = item.partition("=")
+    if sep and re.fullmatch(r"[\w.\-]+", name.strip()):
+        if _CREDENTIAL_NAME.search(name) or _secret_shaped(value):
+            return f"{name.strip()}={_REDACTED}"
+        return item
+    return _REDACTED if _secret_shaped(item) else item
+
+
+def redact_extracted(eng) -> int:
+    """Take out of what is stored what a nuclei finding extracted: rows an earlier
+    version of arsenal filed hold the values as they came (13 Dec). Returns how many
+    rows changed; a second call finds nothing to do."""
+    def decide(value, data):
+        done = [_redacted(x) for x in (data.get("extracted") or [])]
+        return None if done == data.get("extracted") else {**data, "extracted": done}
+
+    return sum(eng.store.edit(kind, "nuclei", decide) for kind in ("vuln", "info", "tech"))
+
+
 def _nuclei_host(obj) -> str:
     """Where a finding is, as nuclei says: the origin of the URL it matched. `host`
     alone can be "172.24.77.67" for an application that lives on :3000."""
@@ -348,7 +410,7 @@ def nuclei(path: Path):
             "class": template.split("/")[1] if template.startswith("http/") and "/" in template else None,
             "matched": obj.get("matched-at"), "tags": info.get("tags"),
             "matcher": [matcher] if matcher else [],
-            "extracted": [str(x) for x in extracted] if isinstance(extracted, list) else [],
+            "extracted": [_redacted(x) for x in extracted] if isinstance(extracted, list) else [],
             "cve": [str(c) for c in (classification.get("cve-id") or [])[:5]],
             "reference": [str(r) for r in (info.get("reference") or [])[:3]],
         }

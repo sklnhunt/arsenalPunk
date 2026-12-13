@@ -55,7 +55,12 @@ class Scope:
     def _host_of(value: str) -> str:
         v = value.strip()
         if "://" in v:
-            return (urlparse(v).hostname or "").lower()
+            try:
+                return (urlparse(v).hostname or "").lower()
+            except ValueError:
+                # "http://http[[www.in.honda..com/robots.txt", from an archive: one
+                # malformed address among 1.29 million ended the passive stage on 13 Dec
+                return ""
         # strip any :port
         return v.split("/")[0].split(":")[0].lower()
 
@@ -114,3 +119,12 @@ class Scope:
             seen.add(v)
             (keep if self.allows(v) else drop).append(v)
         return keep, drop
+
+    def in_scope(self, values) -> list[str]:
+        """Only the values in scope, in their order and without repeats.
+        For every list a stage builds from what the store already holds — scripts to
+        fetch, candidates to test, live hosts to scan. The store is checked when
+        something enters it and not again afterwards: on 13 Dec an engagement
+        narrowed to one host still fetched 171 script addresses of four others,
+        because its store had them from before the scope changed."""
+        return self.filter(values)[0]

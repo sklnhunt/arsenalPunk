@@ -15,6 +15,11 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from arsenal import integrations
 
+# The feed checks the scope before it sends a URL (13 Dec); everything these tests
+# store stands for an address in scope.
+_EVERYTHING = type("Scope", (), {"allows": staticmethod(lambda value: True),
+                                 "in_scope": staticmethod(lambda values: list(dict.fromkeys(values)))})()
+
 try:
     from openpyxl import Workbook, load_workbook
     from openpyxl.worksheet.datavalidation import DataValidation
@@ -153,7 +158,7 @@ class TestBurpFeed(unittest.TestCase):
         """The routing table of the machine the tests run on is not what is under
         test: where the Windows host is, is given."""
         with mock.patch.object(integrations, "default_gateway", return_value=gateway):
-            integrations.burp_feed(type("Eng", (), {"store": _Urls(**kinds)})(), self.log.append,
+            integrations.burp_feed(type("Eng", (), {"store": _Urls(**kinds), "scope": _EVERYTHING})(), self.log.append,
                                    proxy=proxy or self.proxy)
 
     @staticmethod
@@ -174,7 +179,7 @@ class TestBurpFeed(unittest.TestCase):
         self.assertEqual({ua for _, ua in _RecordingProxy.seen}, {"arsenal-burp-feed"})
 
     def test_it_says_how_many_and_how_fast(self):
-        eng = type("Eng", (), {"store": _Urls(url=["http://target/a"]), "rate": 30})()
+        eng = type("Eng", (), {"store": _Urls(url=["http://target/a"]), "rate": 30, "scope": _EVERYTHING})()
         integrations.burp_feed(eng, self.log.append, proxy=self.proxy)
         self.assertEqual(self.log[0], f"burp: 1 url(s) to feed through {self.proxy}, no faster than 30 a second")
 
@@ -238,7 +243,8 @@ class TestBurpFeed(unittest.TestCase):
         # to review them, or to replay them from where Burp's listener is reachable
         with contextlib.redirect_stdout(io.StringIO()) as out:
             integrations.burp_feed(
-                type("Eng", (), {"store": _Urls(live=["http://target"], url=["http://target/a?x=1", "http://target/app.js"])})(),
+                type("Eng", (), {"store": _Urls(live=["http://target"], url=["http://target/a?x=1", "http://target/app.js"]),
+                                 "scope": _EVERYTHING})(),
                 self.log.append, proxy=self.proxy, list_only=True)
         self.assertEqual(out.getvalue().splitlines(), ["http://target", "http://target/a?x=1"])
         self.assertEqual((_RecordingProxy.seen, self.log), ([], []))
@@ -269,9 +275,18 @@ class TestBurpFeed(unittest.TestCase):
         self._feed(url=["http://target/wiki/Foo%20Bar"])
         self.assertEqual([r for r, _ in _RecordingProxy.seen], ["GET http://target/wiki/Foo%20Bar HTTP/1.1"])
 
+    def test_nothing_outside_the_scope_is_fed(self):
+        # a host the store still holds from before the engagement was narrowed
+        from arsenal.scope import Scope
+        eng = type("Eng", (), {"store": _Urls(live=["http://target", "http://other.target"],
+                                              url=["http://other.target/x?y=1"]),
+                               "scope": Scope({"in_scope": {"domains": ["target"]}})})()
+        self.assertEqual(integrations.burp_urls(eng), (["http://target"], 1))
+
     def test_no_faster_than_the_engagements_rate(self):
         started = time.monotonic()
-        eng = type("Eng", (), {"store": _Urls(url=[f"http://target/{i}" for i in range(4)]), "rate": 200})()
+        eng = type("Eng", (), {"store": _Urls(url=[f"http://target/{i}" for i in range(4)]), "rate": 200,
+                               "scope": _EVERYTHING})()
         integrations.burp_feed(eng, self.log.append, proxy=self.proxy)
         elapsed = time.monotonic() - started
         self.assertEqual(len(_RecordingProxy.seen), 4)

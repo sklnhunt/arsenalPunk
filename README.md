@@ -31,7 +31,7 @@ passive → active → crawl → discover → scan
 | `discover` | Content, parameters, directory listings, WAF, TLS, WordPress | ffuf · feroxbuster · arjun · a built-in listing check · wafw00f · tlsx · graphw00f · wpscan |
 | `scan` | Known issues and XSS on parameterised endpoints | nuclei · dalfox |
 
-- **Scope first.** Every host, IP and URL is checked against the engagement's `scope.yaml` before a tool touches it.
+- **Scope first.** Every host, IP and URL is checked against the engagement's `scope.yaml` when it enters the store and again whenever a later stage builds a list from what is stored. A nuclei template that would ask another host is not run, the crawler stays on the hosts it is given, and a redirect is followed only where the scope covers. The headless crawl is a browser, and what it loads is not held (see *Scope and safety*).
 - **One store.** Results are merged and de-duplicated, and each asset is tagged with the tool that found it.
 - **A "nothing" says why.** A tool that found nothing, a tool whose requests failed, and a target that stopped answering are reported as three different things.
 - **Resumable.** A finished stage is skipped on the next run; a stopped one runs again.
@@ -195,7 +195,7 @@ Options of `arsenal run`:
 | `--stage, -s` | Run one stage only |
 | `--tool` | Run only this tool inside the stage it belongs to; `--stage` may be left out; may be repeated |
 | `--force` | Run stages again even when they are done |
-| `--dry-run` | Print the commands without running them |
+| `--dry-run` | Print the commands without running them. Nothing is stored and no stage is marked, so the real run is not skipped |
 
 `arsenal run` exits with code 1 when a stage ends with nothing usable. [How a run progresses](docs/guide.md#how-a-run-progresses) has the detail, including what happens when a target stops answering.
 
@@ -216,12 +216,18 @@ A profile sets the request rate, threads, wordlist, crawl depth (`katana_depth`)
 
 ## Scope and safety
 
-- `scope.yaml` is checked before any host, IP or URL is touched. Out-of-scope items go to `out_of_scope.log` and are never scanned.
+- `scope.yaml` is checked before any host, IP or URL is touched: when it enters the store, and again each time a later stage builds a list from what is stored (the scripts to read, the hosts to fuzz and scan, the candidate lists, the Burp feed). Out-of-scope items go to `out_of_scope.log` and are never scanned.
 - A bare IP address is out of scope unless it is in `in_scope.cidrs`, it is the address the engagement is scoped to, or arsenal resolved it from an in-scope domain.
-- The engagement's `rate_limit` is a hard ceiling for every tool that sends traffic.
+- A nuclei template that sends a request to a host other than the target is not run. `arsenal doctor` says how many there are in a profile's set, and each scan writes the list to `recon/nuclei_left_out.txt`. A finding matched outside the scope is not stored.
+- A redirect is followed only to an address the scope covers, and that address becomes a live host of its own. One that leaves the scope is not requested; the report lists it under *Redirects* with where it points, so it can be added to `scope.yaml` if the programme allows it.
+- The crawler is given the live hosts only, and stays on them. (Its own default is to follow what it finds on the whole root domain.)
+- **The headless crawl is a browser, and that part is not held.** It loads whatever an in-scope page references — a script, a font, an embed on another host — and follows a page's redirects, as a visitor's browser does. arsenal checks the hosts it hands out and every address it stores, not what the browser is made to load.
+- A dry run stores nothing and marks no stage.
+- Every tool that sends traffic is held to the engagement's `rate_limit` by its own limiter. For nuclei that is the average of a run (26–29 requests a second under a limit of 30, measured on a local server) and not every ten seconds: one ten-second window reached 33. For a programme that counts each second, set `rate_limit` below the programme's limit.
 - A target that stops answering is left alone: the stage stops and is marked failed.
 - A tool that hits its time limit is killed together with its whole process group.
-- A secret found in a script is stored by kind and file, never by value.
+- A secret is stored by kind and location, never by value: in a script, or in what a nuclei finding extracted.
+- The report starts with **Look at these first**: what the run found that is worth a person's attention, by class — vulnerabilities, exposed credentials and files, directory listings, secrets in code, XSS, takeovers, sensitive paths.
 
 More on this in the guide: [Scope](docs/guide.md#scope).
 
@@ -262,7 +268,7 @@ cd ~/pentestArsenal
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-261 tests. Some of them run the real `tools.yaml` commands against a throwaway web server on 127.0.0.1; they are skipped when their tool is not on PATH.
+297 tests. Some of them run the real `tools.yaml` commands against a throwaway web server on 127.0.0.1; they are skipped when their tool is not on PATH.
 
 ## Project layout
 
@@ -281,6 +287,8 @@ pentestArsenal/
 
 ## Status
 
-v1.5.0. The five stages have run end to end on two real targets: a classic multi-page site (testasp.vulnweb.com) and a single-page app on an IP address and port (OWASP Juice Shop). Most command templates and parsers have been checked against real tool output on those runs; the exceptions are listed in the roadmap.
+v1.5.1. The five stages have run end to end on two real targets: a classic multi-page site (testasp.vulnweb.com) and a single-page app on an IP address and port (OWASP Juice Shop). Most command templates and parsers have been checked against real tool output on those runs; the exceptions are listed in the roadmap.
+
+On 13 Dec the other three profiles ran for the first time and showed gaps in the scope guard. They are closed in v1.5.1 ([STATUS.md](STATUS.md) section 4.5), which has run once through every stage on a lab built for it, and not yet on a real site.
 
 Not everything is verified yet. Only the `quick` profile has run on a target, and `arsenal triage` has not run with AI enabled. The full list is in [Not verified yet](ROADMAP.md#not-verified-yet); what works today is in [STATUS.md](STATUS.md).

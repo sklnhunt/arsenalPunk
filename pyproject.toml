@@ -1,6 +1,6 @@
 [project]
 name = "arsenal-recon"
-version = "1.5.0"
+version = "1.5.1"
 description = "Scope-aware recon/enumeration orchestrator for web app pentests"
 requires-python = ">=3.9"
 dependencies = ["typer>=0.9", "rich>=13", "pyyaml>=6", "openpyxl>=3.1"]

@@ -93,7 +93,9 @@ def run(name: str, profile: str = typer.Option("standard", "--profile", "-p"),
     A stage that is done is skipped, so a run can be resumed. --tool runs what was
     named on what the stage already knows — `--stage discover --tool ffuf` fuzzes
     without arjun, wafw00f or the rest — which is how a stage is finished by hand
-    after a tool or its target failed midway. The stage then counts as done."""
+    after a tool or its target failed midway. A stage run with --tool is left as it
+    was: a full run runs the tools that did not. --dry-run prints the commands and
+    writes nothing: no stage is marked, and no tool's output is filed."""
     eng = _eng(name, profile, dry)
     stages = [stage] if stage else pipeline.STAGES
     for st in stages:
@@ -241,16 +243,23 @@ def doctor(profile: str = typer.Option("standard", "--profile")):
         return
     try:
         templates, exclude = pipeline.nuclei_selection(fake)
+        leaving = pipeline.nuclei_leaving(fake, templates, exclude)
     except ValueError as e:
         con.print(f"nuclei templates: [red]{e}[/red]"); return
     if not templates:
         con.print(f"nuclei templates: [green]ok[/green] {root} · {profile} uses nuclei's automatic mode")
-        return
-    count = sum(1 for name in templates for _ in (root / name).rglob("*.yaml"))
-    off = sum(1 for name in exclude for _ in (root / name).rglob("*.yaml"))
-    con.print(f"nuclei templates: [green]ok[/green] {root} · {profile} runs {' + '.join(templates)}"
-              + (f" minus {', '.join(exclude)}" if exclude else "")
-              + f" — about {count - off:,} templates per host")
+    else:
+        count = sum(1 for name in templates for _ in (root / name).rglob("*.yaml"))
+        off = sum(1 for name in exclude for _ in (root / name).rglob("*.yaml"))
+        con.print(f"nuclei templates: [green]ok[/green] {root} · {profile} runs {' + '.join(templates)}"
+                  + (f" minus {', '.join(exclude)}" if exclude else "")
+                  + f" — about {count - off - len(leaving):,} templates per host")
+    if leaving:
+        # the scope guard sees the hosts arsenal hands to nuclei, not what a template
+        # asks for: those that ask somebody else are found and left out on every run
+        hosts = sorted({h for hs in leaving.values() for h in hs})
+        con.print(f"  not run, they send a request to another host: [bold]{len(leaving)}[/bold] template(s) "
+                  f"({', '.join(hosts[:5])}{', …' if len(hosts) > 5 else ''})")
 
 
 @app.command()

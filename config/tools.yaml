@@ -133,8 +133,12 @@ httpx:
   sends_traffic: true
   # Not `expect_output`: on a host whose open port speaks no HTTP, nothing written
   # is the finding, and the active stage says so in its own words.
+  # No `-fr`: with it httpx followed every redirect itself, silently — to the https
+  # of a site already probed on http (two live hosts for one site), and to hosts the
+  # scope does not cover. A redirect is reported (`-location`) and the active stage
+  # follows it where the scope allows the address (pipeline._follow_redirects).
   commands:
-    - "httpx -l {infile} -td -title -sc -cl -favicon -tls-grab -cdn -fr -json -o {outfile}"
+    - "httpx -l {infile} -td -title -sc -cl -favicon -tls-grab -cdn -location -json -o {outfile}"
 
 gau:
   bin: gau
@@ -163,8 +167,17 @@ katana:
   aggregates: urls
   validated_with: "1.8.0"
   sends_traffic: true
+  # `-fs fqdn`: katana's own scope is the ROOT DOMAIN of each seed by default, and it
+  # navigates to what it finds there. On 13 Dec an engagement narrowed to five hosts
+  # of a domain had its crawl report 2,170 addresses: 505 on the five, 1,538 on 26
+  # other hosts of the domain (1,037 on one of them). With the fully qualified name
+  # as the scope it stays on each host it is given — the live hosts, in scope by then.
+  # `-dr`: no redirect followed. That holds in plain mode only. In headless mode the
+  # browser follows a redirect wherever it leads, and loads whatever a page
+  # references on any host — as a visitor's browser does — and katana has no option
+  # against it (STATUS.md section 7).
   commands:
-    - "katana -list {infile} -jc -jsl -headless -d 4 -kf all -rl {rate} -silent -o {outfile}"
+    - "katana -list {infile} -jc -jsl -headless -fs fqdn -dr -d 4 -kf all -rl {rate} -silent -o {outfile}"
 
 # ---- the JavaScript passes -------------------------------------------------
 # All four read the local copies pipeline._fetch_scripts made in recon/js/ — each

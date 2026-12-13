@@ -156,6 +156,26 @@ class Store:
             self.db.commit()
             return changed
 
+    def edit(self, kind: str, tool: str, decide) -> int:
+        """Change the `data` of the `kind` assets that `tool` reported. `decide(value,
+        data)` returns the data as it should be from now on, or None to leave the row
+        alone. Returns how many rows changed. For what a row holds, not where it is
+        (that is `rewrite`): what a nuclei finding extracted, taken out of rows an
+        earlier version stored as it came."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT a.id, a.value, a.data FROM assets a WHERE a.kind=? AND EXISTS "
+                "(SELECT 1 FROM provenance p WHERE p.asset_id=a.id AND p.tool=?)",
+                (kind, tool)).fetchall()
+            changed = 0
+            for r in rows:
+                data = decide(r["value"], json.loads(r["data"] or "{}"))
+                if data is not None:
+                    self.db.execute("UPDATE assets SET data=? WHERE id=?", (json.dumps(data), r["id"]))
+                    changed += 1
+            self.db.commit()
+            return changed
+
     def mark_stage(self, stage: str, status: str):
         with self._lock:
             self.db.execute(

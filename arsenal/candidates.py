@@ -185,7 +185,10 @@ def _plain_host(url: str) -> str:
 
 def _analyze(eng) -> dict:
     """bucket -> {pattern_key: [urls]} for clean patterns, plus '_all' raw lists,
-    plus the URLs that are endpoints of the application at all ("clean")."""
+    plus the URLs that are endpoints of the application at all ("clean").
+    Only what the scope allows today: this is where the lists that are *sent* come
+    from — dalfox's targets, arjun's, the Burp feed — and a stored URL is checked
+    when it enters the store, not afterwards."""
     urls = set(eng.store.values("url")) | set(eng.store.values("live"))
     urls |= {p for p in eng.store.values("param") if "?" in p}
     groups = {b: {} for b in ALL_BUCKETS}
@@ -200,6 +203,8 @@ def _analyze(eng) -> dict:
             continue
         if not p.netloc or CONTROL.search(u) or any(_bad_param(k) for k in params):
             continue        # never a real URL of this app: kept out of every list
+        if not eng.scope.allows(u):
+            continue        # stored while the scope covered it, or by a wider one: not this engagement's
         if TRANSPORT.search(p.path):
             continue        # a fresh URL per poll, nothing in it to test
         path = (p.path or "/").lower()

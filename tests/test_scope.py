@@ -92,5 +92,30 @@ class TestAddressScope(unittest.TestCase):
         self.assertEqual(drop, ["http://172.24.77.68/"])
 
 
+class TestMalformedAddresses(unittest.TestCase):
+    """An archived address can be anything. On 13 Dec one of them ended the passive
+    stage of a production target with a traceback: `urlparse` raises on it."""
+
+    def test_one_malformed_address_is_out_of_scope_and_not_an_error(self):
+        # from waymore's output for that domain: a bracket opened and never closed
+        bad = "http://http[[www.in.honda..com/robots.txt"
+        s = Scope({"domain": "honda.test", "in_scope": {"domains": ["one.honda.test"]}})
+        self.assertFalse(s.allows(bad))
+        keep, drop = s.filter([bad, "http://one.honda.test/x"])
+        self.assertEqual((keep, drop), (["http://one.honda.test/x"], [bad]))
+
+
+class TestInScope(unittest.TestCase):
+    """Only what the scope allows, for every list a stage builds from the store."""
+
+    def test_order_is_kept_and_repeats_and_blanks_are_dropped(self):
+        s = Scope({"in_scope": {"domains": ["one.test"]}})
+        self.assertEqual(s.in_scope(["http://one.test/b.js", "http://two.test/a.js", "http://one.test/b.js",
+                                     "", " http://one.test/a.js "]),
+                         ["http://one.test/b.js", "http://one.test/a.js"])
+        self.assertEqual(s.in_scope([]), [])
+        self.assertEqual(s.in_scope(["two.test"]), [])
+
+
 if __name__ == "__main__":
     unittest.main()

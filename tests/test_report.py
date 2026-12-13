@@ -26,9 +26,14 @@ class _Store:
         return self._meta.get(key)
 
 
-def _eng(urls=(), rows=(), meta=None):
+def _eng(urls=(), rows=(), meta=None, scope=None):
+    # by default everything these tests store stands for an address in scope: the
+    # lists and the report check
     return type("Eng", (), {"name": "t", "profile_name": "standard",
-                            "store": _Store(urls, rows, meta)})()
+                            "store": _Store(urls, rows, meta),
+                            "scope": scope or type("Scope", (), {
+                                "allows": staticmethod(lambda value: True),
+                                "in_scope": staticmethod(lambda values: list(dict.fromkeys(values)))})()})()
 
 
 class TestCandidatesInReport(unittest.TestCase):
@@ -141,6 +146,99 @@ class TestV15Sections(unittest.TestCase):
         md = report.build_markdown(_eng(rows=[
             _row("info", "a|b @ http://target.com", **{"class": "x", "matched": "http://target.com/p|q"})]))
         self.assertIn("| x | a/b | http://target.com | `/p/q` |", md)
+
+
+def _info(label, cls, tags=None, **data):
+    # a real informational row as the parser stores it since 13 Dec
+    row = _row("info", f"{label} @ https://target.com", severity="unknown",
+               matched="https://target.com/", matcher=[], extracted=[], cve=[])
+    row["data"].update({"class": cls, "tags": tags or [], **data})
+    return row
+
+
+class TestLookFirst(unittest.TestCase):
+    """The section "Look at these first". Until 13 Dec a credential disclosure on a
+    production host was one informational row of 72, between missing headers, and
+    the only way to notice it was to read the table."""
+
+    ROWS = [
+        _info("HTTP Missing Security Headers (x-frame-options)", "misconfiguration"),
+        _info("Detect Amazon-S3 Bucket", "exposures"),
+        _info("Credentials Disclosure Check", "exposures", ["exposure", "credential"],
+              extracted=["API_key=<value not stored>"]),
+        _row("listing", "http://target.com/ftp", entries=[]),
+        _row("url", "http://target.com/.git/config", status=200),
+        _row("url", "http://target.com/ftp/.env", status=403),
+        _row("url", "http://target.com/console", status=200),          # a front-end route, not a signal
+        _row("url", "http://target.com/actuator", status=200),         # at the root, and seen to answer
+        _row("url", "http://target.com/metrics", status=None),         # only archived: not known to exist
+        _row("url", "http://target.com/webruntime/log/metrics", status=200),   # a word in an ordinary path
+        _row("secret", "AWS Access Key in http://target.com/app.js"),
+        _row("vuln", "Prometheus Metrics - Detect @ http://target.com", severity="medium"),
+        _row("xss", "http://target.com/a?q=%3Csvg%20onload%3D1%3E", severity="high"),
+        _row("takeover", "lab.target.com", service="github_pages"),
+    ]
+
+    def test_what_is_worth_a_persons_attention_by_class_and_first_in_the_report(self):
+        md = report.build_markdown(_eng(rows=self.ROWS))
+        first = md[:md.index("## Asset counts")]
+        self.assertEqual(md.index("## Look at these first") < md.index("## Asset counts"), True)
+        self.assertEqual([l for l in first.splitlines() if l.startswith("- **")], [
+            "- **Vulnerabilities (nuclei)** (1): `medium: Prometheus Metrics - Detect @ http://target.com`",
+            # a credential before a bucket, whatever the table's order
+            "- **Exposed credentials and files (nuclei)** (2): `Credentials Disclosure Check @ https://target.com`, "
+            "`Detect Amazon-S3 Bucket @ https://target.com`",
+            "- **Directory listings** (1): `http://target.com/ftp`",
+            "- **Secrets in code** (1): `AWS Access Key in http://target.com/app.js`",
+            "- **XSS (dalfox)** (1): `http://target.com/a?q=%3Csvg%20onload%3D1%3E`",
+            "- **Subdomain takeovers (dnsReaper)** (1): `lab.target.com`",
+            "- **Sensitive paths** (3): `http://target.com/.git/config (200)`, "
+            "`http://target.com/ftp/.env (403)`, `http://target.com/actuator (200)`",
+        ])
+        # a missing header is a row of the table below, not something to look at first
+        self.assertNotIn("x-frame-options", first)
+        self.assertIn("| misconfiguration | HTTP Missing Security Headers (x-frame-options)", md)
+
+    def test_when_there_is_nothing_it_says_so(self):
+        md = report.build_markdown(_eng(rows=[_info("HTTP Missing Security Headers (x-frame-options)",
+                                                    "misconfiguration")]))
+        self.assertIn("Nothing of the kind was found: no vulnerability, no exposure, no directory "
+                      "listing, no secret, and no sensitive path among the addresses known.", md)
+        section = md[md.index("## Look at these first"):md.index("## Asset counts")]
+        self.assertEqual([l for l in section.splitlines() if l.startswith("- ")], [])
+
+    def test_ten_are_named_and_the_rest_counted(self):
+        md = report.build_markdown(_eng(rows=[_row("url", f"http://target.com/backup{i}.sql", status=200)
+                                              for i in range(12)]))
+        self.assertIn("- **Sensitive paths** (12): ", md)
+        self.assertIn("`http://target.com/backup9.sql (200)` … 2 more", md)
+        self.assertNotIn("backup10", md)
+
+    def test_a_finding_from_outside_the_scope_is_not_reported(self):
+        # 13 Dec: a template asked Microsoft about the domain, and the finding was
+        # stored under login.microsoftonline.com
+        from arsenal.scope import Scope
+        elsewhere = _row("info", "Microsoft Entra ID Tenant ID - Detect @ https://login.microsoftonline.com:443",
+                         severity="info", matched="https://login.microsoftonline.com:443/target.com/v2.0/",
+                         matcher=[], extracted=[], cve=[], **{"class": "exposures"})
+        eng = _eng(rows=[_info("HTTP Missing Security Headers (x-frame-options)", "misconfiguration"), elsewhere],
+                   scope=Scope({"in_scope": {"domains": ["target.com"]}}))
+        md = report.build_markdown(eng)
+        self.assertNotIn("login.microsoftonline.com", md)
+        self.assertIn("HTTP Missing Security Headers (x-frame-options)", md)
+
+
+class TestRedirects(unittest.TestCase):
+    def test_each_redirect_its_target_and_whether_it_was_followed(self):
+        from arsenal.scope import Scope
+        md = report.build_markdown(_eng(rows=[
+            _row("redirect", "http://target.com", status=301, location="https://target.com/"),
+            _row("redirect", "http://old.target.com", status=302, location="https://vendor.example.com/login")],
+            scope=Scope({"in_scope": {"domains": ["target.com"]}})))
+        self.assertIn("## Redirects", md)
+        self.assertIn("| `http://target.com` | 301 | `https://target.com/` | yes |", md)
+        self.assertIn("| `http://old.target.com` | 302 | `https://vendor.example.com/login` | "
+                      "no: outside the scope |", md)
 
 
 if __name__ == "__main__":
