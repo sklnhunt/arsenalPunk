@@ -20,7 +20,8 @@ from rich.console import Console
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from arsenal import config, pipeline
 from arsenal.engagement import Engagement
-from arsenal.pipeline import _each_port, _ports_spec, _private_address, _subdomain_targets
+from arsenal.pipeline import (_cdn_fronted, _each_port, _in_cdn, _ports_spec, _private_address,
+                             _subdomain_targets)
 from arsenal.scope import Scope
 
 
@@ -320,6 +321,122 @@ class TestAddressScopeStages(_Engagement):
         self.assertTrue(any("passive: skipped" in line for line in log))
 
 
+class TestCdnFronted(_Engagement):
+    """A name whose CNAME chain ends in a CDN's domain resolves to the CDN's address, not
+    the target's. naabu's -exclude-cdn goes by address ranges and did not know an Akamai
+    edge, and nmap then ran -sV -sC on it: on 13 Dec, on three of the five names an
+    engagement was scoped to. The name is still asked for web pages — it is in scope."""
+
+    AKAMAI = ["www-example-com.v.example.net", "www.example.com.edgekey.net", "e6858.dsce9.akamaiedge.net"]
+    RECORDS = [{"host": "www.example.com", "a": ["203.0.113.7"], "cname": AKAMAI},
+               {"host": "api.example.com", "a": ["198.51.100.5", "203.0.113.7"]},    # no CNAME; the edge's address
+               {"host": "origin.example.com", "a": ["192.0.2.9"], "cname": ["origin.example.net"]}]
+    SAID = ("naabu: 2 name(s) served through a CDN — their address is the CDN's, not the target's — "
+            "are not port-scanned, and nmap is not run on them: api.example.com (the same address as "
+            "one of them), www.example.com (akamaiedge.net). httpx still asks them for web pages ({})")
+
+    def _stage(self, records=None, scope_yaml="domain: example.com\n", earlier=None, **kw):
+        """The active stage on an engagement whose resolvers answer with `records` (dnsx's
+        JSON objects) and whose naabu finds 443 open on origin.example.com. `earlier`
+        gets the engagement before the stage, to store what a real run left. The runner
+        only renders, so httpx is answered nothing and the stage ends with that; what
+        was rendered is kept as [(tool, command)]."""
+        eng = self._eng(scope_yaml, **kw)
+        records = self.RECORDS if records is None else records
+        if earlier:
+            earlier(eng)
+        eng.asked = []
+
+        def run(tool, template, subs, timeout=1800):
+            cmd = template.format(**subs)
+            eng.asked.append((tool, cmd))
+            text = {"puredns": "".join(o["host"] + "\n" for o in records),
+                    "dnsx": "".join(json.dumps(o) + "\n" for o in records),
+                    "naabu": json.dumps({"host": "origin.example.com", "ip": "192.0.2.9", "port": 443}) + "\n",
+                    }.get(tool)
+            if text is not None:
+                Path(subs["outfile"]).write_text(text)
+            return {"tool": tool, "cmd": cmd, "rc": 0, "secs": 0}
+        eng.runner.run = run
+        log = []
+        reason = pipeline.active(eng, log.append)
+        self.assertTrue(reason and reason.startswith("no live web hosts"), (reason, log))   # it ran to its end
+        return eng, log
+
+    def _file(self, eng, name):
+        return (eng.dir / "recon" / name).read_text()
+
+    @staticmethod
+    def _commands(eng, tool):
+        return [c for t, c in eng.asked if t == tool]
+
+    def test_the_suffix_is_matched_by_whole_label(self):
+        for name, cdn in (("e6858.dsce9.akamaiedge.net", "akamaiedge.net"),
+                          ("www.apple.com.edgekey.net", "edgekey.net"),
+                          ("a123.g.akamai.net", "akamai.net"),
+                          ("d111111abcdef8.cloudfront.net", "cloudfront.net"),
+                          ("example.com.cdn.cloudflare.net.", "cdn.cloudflare.net")):
+            self.assertEqual(_in_cdn(name), cdn, name)
+        for name in ("example.com", "notedgekey.net", "edgekey.net.example.com", "akamaiedge.net.evil.com", ""):
+            self.assertIsNone(_in_cdn(name), name)
+
+    def test_what_dnsx_stored_decides(self):
+        eng = self._eng()
+        for o in self.RECORDS:
+            eng.store.add("resolved", o["host"], "puredns")
+            eng.store.add("resolved", o["host"], "dnsx", {"a": o["a"], "cname": o.get("cname")})
+        fronted, behind, edge = _cdn_fronted(eng)
+        self.assertEqual(fronted, {"www.example.com": "akamaiedge.net"})
+        self.assertEqual(behind, {"www.example.com", "api.example.com"})      # api shares the edge's address
+        self.assertEqual(edge, {"203.0.113.7"})
+        # nothing stored by dnsx — a dry run, or an engagement that never got this far
+        self.assertEqual(_cdn_fronted(self._eng(name="fresh")), ({}, set(), set()))
+
+    def test_it_is_not_port_scanned_and_still_asked_for_its_web_port(self):
+        eng, log = self._stage(scope_yaml="domain: example.com\nports: [443]\n")
+        self.assertEqual(self._file(eng, "_hosts.txt"), "origin.example.com")
+        self.assertEqual(len(self._commands(eng, "naabu")), 1)
+        self.assertEqual(len(self._commands(eng, "nmap")), 1)
+        self.assertIn("-p 443 192.0.2.9", self._commands(eng, "nmap")[0])         # the origin's address only
+        self.assertEqual(self._file(eng, "_httpx_in.txt"),
+                         "api.example.com:443\norigin.example.com:443\nwww.example.com:443")
+        self.assertIn(self.SAID.format("ports 443"), log)
+
+    def test_without_a_port_list_their_80_and_443_are_asked(self):
+        eng, log = self._stage()
+        self.assertEqual(self._file(eng, "_hosts.txt"), "origin.example.com")
+        self.assertEqual(self._file(eng, "_httpx_in.txt").split(),
+                         ["api.example.com", "origin.example.com", "origin.example.com:443", "www.example.com"])
+        self.assertIn(self.SAID.format("their 80 and 443"), log)
+
+    def test_a_port_an_earlier_run_found_on_the_edge_is_not_looked_at_again(self):
+        # The engagement was scanned before this rule: what naabu found on the edge's
+        # address is in the store, and nmap reads the store, on any run.
+        def earlier(eng):
+            eng.store.add("port", "203.0.113.7:443", "naabu", {"ip": "203.0.113.7", "port": 443})
+        eng, log = self._stage(earlier=earlier)
+        self.assertNotIn("203.0.113.7", " ".join(self._commands(eng, "nmap")))
+        self.assertNotIn("203.0.113.7", self._file(eng, "_httpx_in.txt"))
+        self.assertEqual(len(self._commands(eng, "nmap")), 1)                     # the origin's, as before
+        self.assertIn("nmap: 1 port(s) left out: they are open on a CDN's address", log)
+
+    def test_when_every_name_is_behind_a_cdn_nothing_is_port_scanned(self):
+        eng, log = self._stage([self.RECORDS[0]], scope_yaml="domain: example.com\nports: [443]\n")
+        self.assertEqual((self._file(eng, "_hosts.txt"), self._commands(eng, "naabu"), self._commands(eng, "nmap")),
+                         ("", [], []))
+        self.assertEqual(self._file(eng, "_httpx_in.txt"), "www.example.com:443")
+        self.assertIn("naabu: nothing to port-scan: every host in scope is served through a CDN", log)
+
+    def test_a_dry_run_leaves_out_what_an_earlier_real_run_stored(self):
+        def earlier(eng):
+            for o in self.RECORDS:
+                eng.store.add("resolved", o["host"], "dnsx", {"a": o["a"], "cname": o.get("cname")})
+        eng, log = self._stage([], dry=True, earlier=earlier)
+        self.assertEqual(self._file(eng, "_hosts.txt"), "origin.example.com")
+        self.assertEqual(len(self._commands(eng, "naabu")), 1)                    # rendered, as a dry run does
+        self.assertIn(self.SAID.format("their 80 and 443"), log)
+
+
 class TestAliveCheck(_Engagement):
     """Before a tool sends traffic, the target is asked whether it is still there.
     On 5 Dec a lab application restarted during content discovery, and the next
@@ -500,6 +617,58 @@ class TestScripts(_Engagement):
         with self.assertRaises(pipeline.TargetDown):
             pipeline._fetch_scripts(self.eng, [].append, [f"{dead}/a.js", f"{dead}/b.js", f"{dead}/c.js"])
 
+    def test_an_address_whose_port_does_not_match_its_scheme_is_not_asked_for(self):
+        # 13 Dec: `https://host:80/…`, from an archive. Nothing answers it as written,
+        # and three of them in a row were taken for a target that had stopped answering
+        host = "127.0.0.1"
+        with _server(self.Handler) as (base, hits):
+            log = []
+            files = pipeline._fetch_scripts(self.eng, log.append,
+                                            [f"https://{host}:80/a.js", f"http://{host}:443/b.js",
+                                             f"{base}/main.js"])
+        self.assertEqual(sorted(files), [f"{base}/main.js"])
+        self.assertEqual([p for _, p in hits], ["/main.js"])            # neither wrong address was asked for
+        self.assertIn("scripts: 2 address(es) whose port does not match their scheme "
+                      "(https://…:80, http://…:443) are not asked for", log)
+
+    def test_the_crawl_leaves_them_out_of_its_script_list_too(self):
+        eng = self._eng(dry=True, name="dry")
+        eng.store.add("live", "http://127.0.0.1", "httpx")
+        eng.store.add("url", "https://127.0.0.1:80/app.js", "waymore")
+        log = []
+        self.assertIsNone(pipeline.crawl(eng, log.append))
+        self.assertIn("js analysis: 1 address(es) whose port does not match their scheme are left out", log)
+        self.assertIn("js analysis: no .js urls found yet", log)
+
+    def test_addresses_that_cannot_be_fetched_do_not_stop_the_stage_while_the_host_answers(self):
+        class Closing(http.server.BaseHTTPRequestHandler):
+            """Closes the connection on three paths: nothing answers them, and the host is up."""
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.server.hits.append((time.monotonic(), self.path))
+                if self.path.endswith("ok.js"):
+                    body = b"var ok = 1;"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.close_connection = True
+                    self.connection.close()
+
+        with _server(Closing) as (base, hits):
+            log = []
+            files = pipeline._fetch_scripts(self.eng, log.append,
+                                            [f"{base}/a.js", f"{base}/b.js", f"{base}/c.js", f"{base}/ok.js"])
+        self.assertEqual(sorted(files), [f"{base}/ok.js"])
+        self.assertEqual(files[f"{base}/ok.js"].read_bytes(), b"var ok = 1;")
+        self.assertTrue(any("3 address(es) in a row could not be fetched, but 127.0.0.1:" in line
+                            and "still accepts connections: going on" in line for line in log), log)
+        self.assertEqual(log[-1], "scripts: 1 on disk, 3 not fetched")
+
     def test_a_dry_run_fetches_nothing(self):
         dry = self._eng(dry=True)
         log = []
@@ -507,6 +676,222 @@ class TestScripts(_Engagement):
         self.assertEqual(len(files), 1)                               # where it would be put
         self.assertFalse(next(iter(files.values())).exists())
         self.assertIn("would fetch 1 script file(s)", log[0])
+
+
+_INDEX = b"<html><body><title>home</title></body></html>"
+
+
+class _App(_Handler):
+    """A single-page app: every route spelled as a path answers its index page."""
+    HELP = b"<html><body><title>Help</title></body></html>"
+    routes = {"/": (200, "text/html", _INDEX),
+              "/address/edit": (200, "text/html", _INDEX),
+              "/2fa/enter": (200, "text/html", _INDEX),
+              "/track-result/new": (200, "text/html", _INDEX),
+              "/faq": (200, "text/html", HELP),
+              "/help": (200, "text/html", HELP),                            # the same page twice
+              "/about": (200, "text/html", b"<html><body><title>About</title></body></html>"),
+              "/api/Quantitys/": (200, "application/json", b'[{"id": 1}]'),
+              "/api/Products/1": (200, "application/json", b'[{"id": 2}]'),
+              "/api/Products/2": (200, "application/json", b'[{"id": 2}]'),
+              "/ftp/": (200, "text/html", b"<title>Listing directory /ftp</title>"),
+              "/gone": (404, "text/html", b"not found")}
+    PATHS = ["/address/edit", "/2fa/enter", "/track-result/new", "/faq", "/help", "/about",
+             "/api/Quantitys/", "/api/Products/1", "/api/Products/2", "/ftp/", "/gone"]
+
+
+class _AppBroken(_App):
+    """testasp.vulnweb.com: the front page answers 500, and its endpoints are pages."""
+    routes = {**_App.routes,
+              "/": (500, "text/html", b"error"),
+              "/address/edit": (200, "text/html", b"<title>edit</title>"),
+              "/2fa/enter": (200, "text/html", b"<title>2fa</title>"),
+              "/track-result/new": (200, "text/html", b"<title>track</title>")}
+
+
+class TestCrawlPages(_Engagement):
+    """What the crawler is started from, and how. On 16 Dec, on Juice Shop, 90 known
+    endpoints were given to the headless crawler as they stood — the app's routes spelled
+    as paths, which it answers with its index page; its API; files off a listing — in one
+    run: to its 1,800 s ceiling. Beyond what the front page alone gives in 5 s they led to
+    152 polling addresses, the same eight script files per page, and two names off a
+    listing. And with a second page the click phases of the two ran on for minutes, on
+    their own too: 186 s for one listing."""
+
+    def _crawl(self, handler=None, runner=None, said=None, profile=None, **kw):
+        """The crawl stage, with only the crawler selected, on an engagement whose store
+        holds the server's paths as addresses. Returns what the stage said, and what the
+        crawler was started from, as [(page, seconds it was given)], in order. `runner`
+        replaces the one that only renders; `said` collects what the tool runner prints."""
+        eng = self._eng(**kw)
+        pipeline.only_tools(eng, ["katana"])
+        eng.profile = {**eng.profile, **(profile or {})}
+        started_from = []
+        render = runner or (lambda tool, template, subs, timeout=1800: {"tool": tool, "rc": 0, "secs": 0})
+
+        def run(tool, template, subs, timeout=1800):
+            started_from.append((Path(subs["infile"]).read_text().strip(), timeout))
+            return {**render(tool, template, subs, timeout), "tool": tool, "cmd": template.format(**subs)}
+        if not kw.get("dry"):
+            eng.runner.run = run
+        handler = handler or _App
+        log, started = [], time.monotonic()
+        with _server(handler) as (base, hits):
+            eng.store.add("live", base, "httpx", {"status": 200})
+            for path in handler.PATHS:
+                eng.store.add("url", base + path, "waymore")
+            with mock.patch.object(pipeline, "_LOG", (said if said is not None else []).append):
+                pipeline.crawl(eng, log.append)
+            took = time.monotonic() - started
+            asked = sorted(p for _, p in hits)
+        return eng, base, started_from, log, asked, took
+
+    def test_the_front_page_in_disguise_is_not_given_to_the_crawler(self):
+        eng, base, started_from, log, asked, _ = self._crawl()
+        pages = [page for page, _ in started_from]
+        self.assertEqual(pages, [base, f"{base}/about", f"{base}/faq"])
+        for not_a_page in ("/address/edit", "/help", "/api/Quantitys/", "/ftp/", "/gone"):
+            self.assertNotIn(f"{base}{not_a_page}", pages, not_a_page)
+        # the index page under another name, a page another of them answers, JSON, a
+        # listing (the discover stage reads it without clicking its files), and gone
+        self.assertEqual(asked, sorted(["/"] + _App.PATHS))       # each once, the front page once
+        self.assertTrue(any(line.startswith("crawl: 11 known endpoint(s) asked for once (") and
+                            "3 answer what the front page answers and are not pages of their own, "
+                            "1 answer what another of them answers, 1 not served any more, "
+                            "3 answer something that is not a page (JSON, text, a file), "
+                            "1 is a directory listing, which the discover stage reads without clicking "
+                            "their files, 2 page(s) of their own → 2 given to the crawler as starting pages"
+                            in line for line in log), log)
+
+    def test_nothing_is_told_apart_on_a_host_whose_front_page_is_not_served(self):
+        eng, base, started_from, log, asked, _ = self._crawl(_AppBroken)
+        pages = sorted(f"{base}{p}" for p in _AppBroken.PATHS
+                       if not p.startswith("/api/") and p not in ("/gone", "/ftp/"))
+        self.assertEqual([page for page, _ in started_from], [base] + pages)
+        self.assertTrue(any("127.0.0.1:" in line and "'s front page answers 500, so its 6 are given untold apart"
+                            in line for line in log), log)
+
+    def test_a_dry_run_asks_nothing(self):
+        eng, base, started_from, log, asked, _ = self._crawl(dry=True)
+        self.assertEqual(asked, [])
+        self.assertEqual([t for t, _ in self._runs(eng)], ["katana"])        # one command, rendered
+        self.assertEqual((eng.dir / "recon/_crawl_001.txt").read_text(), base + "\n")
+        self.assertIn("crawl: (dry-run) the crawler is started once per page: 12 page(s), 60 s each", log)
+
+    def test_at_most_a_cap_per_host_is_given(self):
+        class Many(_App):
+            routes = {"/": (200, "text/html", _INDEX),
+                      **{f"/page/{i}": (200, "text/html", f"<title>page {i}</title>".encode())
+                         for i in range(pipeline._CRAWL_SEEDS_MAX + 20)}}
+            PATHS = [f"/page/{i}" for i in range(pipeline._CRAWL_SEEDS_MAX + 20)]
+
+        eng, base, started_from, log, asked, _ = self._crawl(Many)
+        self.assertEqual(len(started_from), 1 + pipeline._CRAWL_SEEDS_MAX)
+        self.assertEqual(len(asked), 1 + pipeline._CRAWL_SEEDS_MAX + 20)     # each was still asked once
+        self.assertTrue(any(line.startswith("crawl: 60 known endpoint(s) asked for once (") and
+                            f"60 page(s) of their own → {pipeline._CRAWL_SEEDS_MAX} given to the crawler as "
+                            f"starting pages, 20 more than {pipeline._CRAWL_SEEDS_MAX} per host are not" in line
+                            for line in log), log)
+
+    def test_requests_are_spaced_by_the_engagements_rate(self):
+        eng, base, started_from, log, asked, took = self._crawl(scope_yaml="domain: 127.0.0.1\nrate_limit: 30\n",
+                                                                name="paced")
+        self.assertEqual(len(asked), 12)                              # the front page and eleven endpoints
+        self.assertGreaterEqual(took, 11 / 30 - 0.01)
+
+    def test_nothing_is_asked_when_the_crawler_does_not_run(self):
+        # the JavaScript passes alone; a profile that sends no traffic; switched off in
+        # tools.yaml; not installed
+        eng = self._eng()
+        pipeline.only_tools(eng, ["jsluice-strings"])
+        eng.runner.run = lambda tool, template, subs, timeout=1800: \
+            {"tool": tool, "cmd": template.format(**subs), "rc": 0, "secs": 0}
+        with _server(_App) as (base, hits):
+            eng.store.add("live", base, "httpx", {"status": 200})
+            for path in _App.PATHS:
+                eng.store.add("url", base + path, "waymore")
+            pipeline.crawl(eng, [].append)
+            self.assertEqual(hits, [])
+        for profile, setup, line in (("stealth", None, "katana: skipped (stealth profile)"),
+                                     ("quick", "disabled", "katana: skipped (a reason in tools.yaml)"),
+                                     ("quick", "missing", "skip katana: katana not found")):
+            eng = self._eng(profile=profile)
+            pipeline.only_tools(eng, ["katana"])
+            if setup == "disabled":
+                eng.tools["katana"]["disabled"] = "a reason in tools.yaml"
+            if setup == "missing":
+                eng.runner.have = staticmethod(lambda bin_: False)
+            log = []
+            with _server(_App) as (base, hits):
+                eng.store.add("live", base, "httpx", {"status": 200})
+                for path in _App.PATHS:
+                    eng.store.add("url", base + path, "waymore")
+                pipeline.crawl(eng, log.append)
+                self.assertEqual(hits, [], (profile, setup))
+            self.assertIn(line, log)
+
+    def test_when_the_host_has_stopped_answering_the_stage_is_told_to_stop(self):
+        dead = self._dead_url()
+        eng = self._eng()
+        pipeline.only_tools(eng, ["katana"])
+        eng.store.add("live", dead, "httpx", {"status": 200})
+        eng.store.add("url", f"{dead}/address/edit", "waymore")
+        with self.assertRaises(pipeline.TargetDown):
+            pipeline.crawl(eng, [].append)
+
+    def test_the_crawler_is_started_once_per_page_the_front_pages_first(self):
+        eng, base, started_from, log, asked, _ = self._crawl()
+        self.assertEqual(started_from, [(base, 60), (f"{base}/about", 60), (f"{base}/faq", 60)])
+        self.assertEqual(log[-1], "katana: +0 urls from 3 page(s) (0 dropped)")
+        # each run has a list of its own, with that one page
+        self.assertEqual(sorted(p.name for p in (eng.dir / "recon").glob("_crawl_*.txt")),
+                         ["_crawl_001.txt", "_crawl_002.txt", "_crawl_003.txt"])
+        self.assertEqual((eng.dir / "recon/_crawl_002.txt").read_text(), f"{base}/about\n")
+
+    def test_a_page_that_uses_its_time_keeps_what_it_found_and_it_is_no_tool_problem(self):
+        # Juice Shop, 16 Dec: a page the click phase runs on for minutes. It is given a
+        # time; what it found by then is kept, and that is the design, not a failure.
+        def runner(tool, template, subs, timeout=1800):
+            page = Path(subs["infile"]).read_text().strip()
+            if page.endswith("/about"):
+                Path(subs["outfile"]).write_text(page + "/from-the-click-phase\n")
+                return {"rc": -1, "error": "timeout", "secs": timeout}
+            return {"rc": 0, "secs": 6}
+
+        pipeline.reset_warnings()
+        said = []
+        eng, base, started_from, log, asked, _ = self._crawl(runner=runner, said=said)
+        self.assertIn(f"  [yellow]katana {base}/about: used its 60s; what it found by then is kept[/yellow]", said)
+        self.assertIn(f"  [green]✓[/green] katana [{base}] (6s)", said)
+        self.assertEqual(pipeline.WARNINGS, [])
+        self.assertEqual([page for page, _ in started_from], [base, f"{base}/about", f"{base}/faq"])
+        self.assertEqual(log[-1], "katana: +1 urls from 3 page(s) (0 dropped); "
+                                  "1 used the time it was given and kept what was found by then")
+
+    def test_pages_that_do_not_fit_under_the_ceiling_are_named(self):
+        def runner(tool, template, subs, timeout=1800):
+            return {"rc": -1, "error": "timeout", "secs": timeout}
+
+        eng, base, started_from, log, asked, _ = self._crawl(runner=runner, profile={"caps": {"katana": 100}})
+        self.assertEqual(started_from, [(base, 60), (f"{base}/about", 40)])     # the last one gets what is left
+        self.assertIn("crawl: 1 page(s) are not crawled in this run: the crawler's ceiling of 100 s is used", log)
+
+    def test_the_profile_says_how_long_a_page_is_given(self):
+        eng, base, started_from, log, asked, _ = self._crawl(profile={"katana_time": 20})
+        self.assertEqual([seconds for _, seconds in started_from], [20, 20, 20])
+
+    def test_a_run_that_fails_is_a_tool_problem(self):
+        def runner(tool, template, subs, timeout=1800):
+            if Path(subs["infile"]).read_text().strip().endswith("/about"):
+                return {"rc": 1, "secs": 3, "stderr_tail": "[ERR] could not start the browser"}
+            return {"rc": 0, "secs": 6}
+
+        pipeline.reset_warnings()
+        eng, base, started_from, log, asked, _ = self._crawl(runner=runner)
+        self.assertEqual(pipeline.WARNINGS,
+                         [f"katana: exit code 1 on {base}/about after 3s → [ERR] could not start the browser"])
+        self.assertEqual([page for page, _ in started_from],   # the page after it is still crawled
+                         [base, f"{base}/about", f"{base}/faq"])
 
 
 SCRIPT = (b'fetch("/api/v2/items?limit=10");\n'
@@ -819,8 +1204,8 @@ class TestNucleiSelection(unittest.TestCase):
     nuclei). The choice becomes part of a command line."""
 
     @staticmethod
-    def _eng(profile):
-        return type("Eng", (), {"profile": profile})()
+    def _eng(profile, scope=None):
+        return type("Eng", (), {"profile": profile, "scope_cfg": scope or {}})()
 
     def setUp(self):
         # an empty templates directory of its own: what a profile selects is tested
@@ -889,6 +1274,39 @@ class TestNucleiSelection(unittest.TestCase):
         self.assertEqual(pipeline.nuclei_args(self._eng({"nuclei": {"templates": ["/http/exposures/"]}})),
                          "-t http/exposures")
 
+    def test_an_engagement_takes_out_templates_of_its_own(self):
+        # scope.yaml: nuclei: {exclude: [http/default-logins]} — what no profile may run
+        # on this target. Until 16 Dec that took a copy of the templates and two variables
+        standard = config.load_profiles()["standard"]
+        scope = {"nuclei": {"exclude": ["http/default-logins"]}}
+        self.assertEqual(pipeline.nuclei_args(self._eng(standard, scope)),
+                         "-t " + ",".join(standard["nuclei"]["templates"]) + " -et http/default-logins")
+        self.assertEqual(pipeline.nuclei_set_label(self._eng(standard, scope)),
+                         " + ".join(standard["nuclei"]["templates"]) + ", minus http/default-logins")
+        # in automatic mode as well
+        self.assertEqual(pipeline.nuclei_args(self._eng({}, scope)), "-as -et http/default-logins")
+        self.assertEqual(pipeline.nuclei_set_label(self._eng({}, scope)),
+                         "automatic mode, minus http/default-logins")
+        # and after the profile's own
+        self.assertEqual(pipeline.nuclei_args(self._eng(config.load_profiles()["deep"], scope)),
+                         "-t http -et http/token-spray,http/credential-stuffing,http/osint,http/default-logins")
+        # one entry may be written without brackets
+        self.assertEqual(pipeline.nuclei_own_exclusions(
+            self._eng({}, {"nuclei": {"exclude": "http/default-logins"}})), ["http/default-logins"])
+
+    def test_an_exclusion_that_matches_nothing_fails_instead_of_being_ignored(self):
+        # nuclei ignores it (16 Dec, in listing mode: a folder that is not there, and
+        # 5,973 of 5,973 templates still listed): so a misspelt one is found here
+        for bad, said in (("http/default-login", "is not under"),
+                          ("http/../../etc", "is not a template folder or file"),
+                          ("http/x;id", "is not a template folder or file")):
+            with self.assertRaises(ValueError, msg=bad) as caught:
+                pipeline.nuclei_args(self._eng({}, {"nuclei": {"exclude": [bad]}}))
+            self.assertIn(f"scope.yaml `nuclei.exclude`: {bad!r} {said}", str(caught.exception))
+        for own in ("yes", [1], {"exclude": 5}):
+            with self.assertRaises(ValueError, msg=repr(own)):
+                pipeline.nuclei_own_exclusions(self._eng({}, {"nuclei": own}))
+
 
 def _nuclei_finding(matcher=None):
     """A nuclei v3.11.1 `-jsonl` line: the missing-security-headers template on
@@ -911,10 +1329,11 @@ class TestNucleiStage(_Engagement):
         # (TestTemplatesThatLeaveTheTarget), and this command would end with them
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
         for name in config.load_profiles()["quick"]["nuclei"]["templates"]:
-            (Path(tmp.name) / name).mkdir(parents=True)
+            (self.root / name).mkdir(parents=True)
         for patch in (mock.patch.dict(os.environ, {"NUCLEI_TEMPLATES_DIRECTORY": ""}),
-                      mock.patch.object(pipeline, "_NUCLEI_ROOTS", (Path(tmp.name),))):
+                      mock.patch.object(pipeline, "_NUCLEI_ROOTS", (self.root,))):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -931,6 +1350,27 @@ class TestNucleiStage(_Engagement):
         self.assertIn("jsonl", cmd)
         self.assertIn("nuclei: +0 finding(s) on 1 host(s): nothing [http/exposures + http/misconfiguration "
                       "+ http/technologies]", log)
+
+    def test_an_exclusion_in_scope_yaml_reaches_the_command_and_is_said(self):
+        (self.root / "http/default-logins").mkdir()
+        eng = self._eng("domain: target.com\nnuclei:\n  exclude: [http/default-logins]\n", dry=True)
+        eng.store.add("live", "http://target.com", "httpx")
+        log = []
+        self.assertIsNone(pipeline.scan(eng, log.append))
+        cmd = dict(self._runs(eng))["nuclei"]
+        self.assertTrue(cmd.endswith("-t http/exposures,http/misconfiguration,http/technologies "
+                                     "-et http/default-logins"), cmd)
+        self.assertIn("nuclei: not run on this engagement, by scope.yaml: http/default-logins", log)
+        self.assertTrue(any(line.endswith("+ http/technologies, minus http/default-logins]") for line in log), log)
+
+    def test_a_misspelt_exclusion_in_scope_yaml_fails_the_stage_before_nuclei_runs(self):
+        # nuclei ignores an exclusion that matches nothing: a typo must not run what it
+        # was written to stop
+        eng = self._eng("domain: target.com\nnuclei:\n  exclude: [http/default-login]\n", dry=True)
+        eng.store.add("live", "http://target.com", "httpx")
+        reason = pipeline.scan(eng, [].append)
+        self.assertTrue(reason.startswith("scope.yaml `nuclei.exclude`: 'http/default-login' is not under"), reason)
+        self.assertEqual(self._runs(eng), [])
 
     def test_a_set_that_does_not_exist_fails_the_stage_before_nuclei_runs(self):
         eng = self._eng("domain: target.com\n", dry=True)
@@ -1104,7 +1544,7 @@ class TestTemplatesThatLeaveTheTarget(_Engagement):
             self.addCleanup(patch.stop)
 
     def _profile(self, name):
-        return type("Eng", (), {"profile": config.load_profiles()[name]})()
+        return type("Eng", (), {"profile": config.load_profiles()[name], "scope_cfg": {}})()
 
     def test_each_way_of_naming_another_host_is_found(self):
         for text, hosts in [(self.AZURE, ["login.microsoftonline.com"]), (self.SLACK, ["slack.com"]),
@@ -1131,7 +1571,7 @@ class TestTemplatesThatLeaveTheTarget(_Engagement):
                          "-t http -et http/token-spray,http/credential-stuffing,http/osint," + with_rdap)
         # automatic mode takes what it detects from everything: everything is read,
         # and no folder is left out by a profile
-        self.assertEqual(pipeline.nuclei_args(type("Eng", (), {"profile": {}})()),
+        self.assertEqual(pipeline.nuclei_args(type("Eng", (), {"profile": {}, "scope_cfg": {}})()),
                          "-as -et " + ",".join(sorted([*self.LEAVING, "http/miscellaneous/rdap-whois.yaml",
                                                        "http/token-spray/api-slack.yaml"])))
 
@@ -1195,6 +1635,187 @@ class TestTemplatesThatLeaveTheTarget(_Engagement):
         md = report.build_markdown(eng)
         self.assertNotIn("login.microsoftonline.com", md)
         self.assertIn("HTTP Missing Security Headers (x-frame-options)", md)
+
+
+class TestFuzzerRefused(_Engagement):
+    """On 13 Dec a CDN refused ffuf on sight — 403 on every path — and ffuf's own
+    calibration filtered the lot: "+0 paths found", after 279–324 s, on four of five
+    hosts. One request to the front page with each fuzzer's own client comes first."""
+
+    def _engagement(self, host, front, httpx=200, answer=True):
+        """An engagement whose fuzzers are answered `front` on the front page
+        ({tool: status}; 200 for the rest), where httpx was answered `httpx`. What each
+        was asked is kept: (tool, command, whether it was the one request)."""
+        eng = self._eng()
+        eng.store.add("live", host, "httpx", {"status": httpx})
+        eng.asked = []
+
+        def run(tool, template, subs, timeout=1800):
+            cmd = template.format(**subs)
+            eng.asked.append((tool, cmd, "probe" in subs))
+            if "probe" in subs and answer:
+                status = front.get(tool, 200)
+                body = ('{"results": [{"input": {"FUZZ": ""}, "url": "%s/", "status": %d, "length": 10}]}'
+                        % (subs["target"], status) if tool == "ffuf" else
+                        '{"type":"configuration"}\n{"type":"response","url":"%s/","status":%d}\n'
+                        '{"type":"statistics"}\n' % (subs["target"], status))
+                Path(subs["outfile"]).write_text(body)
+            return {"tool": tool, "cmd": cmd, "rc": 0, "secs": 0}
+        eng.runner.run = run
+        return eng
+
+    def test_a_fuzzer_refused_on_the_front_page_is_not_run_and_says_so(self):
+        with _server(_Handler) as (base, hits):
+            eng = self._engagement(base, {"ffuf": 403})
+            pipeline.only_tools(eng, ["ffuf", "feroxbuster"])
+            log = []
+            self.assertIsNone(pipeline.discover(eng, log.append))
+            self.assertEqual(len(hits), 0)                    # a scripted runner: nothing was sent
+        self.assertIn(f"ffuf: not run on {base}: the target answers its request for the front page "
+                      "with 403, where httpx was answered 200. Every path would read the same, and ffuf's "
+                      "own calibration would report it as 0 paths found", log)
+        self.assertFalse([line for line in log if "feroxbuster: not run" in line], log)
+        # one request each; then feroxbuster's real run, and never ffuf's
+        self.assertEqual([(t, one) for t, _, one in eng.asked],
+                         [("ffuf", True), ("feroxbuster", True), ("feroxbuster", False)])
+
+    def test_the_one_request_is_the_front_page_asked_with_the_tools_own_command(self):
+        with _server(_Handler) as (base, _):
+            eng = self._engagement(base, {})
+            pipeline.only_tools(eng, ["ffuf", "feroxbuster"])
+            said = []                                       # what the tool runner prints, per tool
+            with mock.patch.object(pipeline, "_LOG", said.append):
+                pipeline.discover(eng, [].append)
+        ffuf, ferox = [c for t, c, one in eng.asked if one and t == "ffuf"][0], \
+                      [c for t, c, one in eng.asked if one and t == "feroxbuster"][0]
+        self.assertTrue(ffuf.startswith(f"ffuf -u {base}/FUZZ -w "), ffuf)
+        self.assertIn(" -se -mc all -rate ", ffuf)                       # every status kept: the one asked for
+        self.assertNotIn(" -ac ", ffuf)                                   # no calibration to hide behind
+        self.assertEqual(Path(ffuf.split(" -w ")[1].split()[0]).read_text(), "\n")     # FUZZ is the front page
+        self.assertTrue(ferox.startswith(f"feroxbuster -u {base} -w "), ferox)
+        self.assertIn(" --depth 1 ", ferox)
+        self.assertIn(" --dont-filter", ferox)                          # a refusal must reach the output
+        self.assertEqual(len(Path(ferox.split(" -w ")[1].split()[0]).read_text().split()), 1)   # one word
+        self.assertIn("  [green]✓[/green] ffuf [front page] (0s)", said)
+
+    def test_what_httpx_is_refused_too_is_no_refusal_of_the_fuzzer(self):
+        # the front page answers 403 to everybody: nothing says the fuzzer is singled out
+        with _server(_Handler) as (base, _):
+            eng = self._engagement(base, {"ffuf": 403, "feroxbuster": 403}, httpx=403)
+            pipeline.only_tools(eng, ["ffuf", "feroxbuster"])
+            log = []
+            pipeline.discover(eng, log.append)
+        self.assertFalse([line for line in log if "not run on" in line], log)
+        self.assertEqual([one for _, _, one in eng.asked], [True, False, True, False])
+
+    def test_without_an_answer_recorded_the_real_run_is_made(self):
+        # a render-only runner, or a tool that wrote nothing: only a recorded refusal counts
+        with _server(_Handler) as (base, _):
+            eng = self._engagement(base, {}, answer=False)
+            pipeline.only_tools(eng, ["ffuf", "feroxbuster"])
+            pipeline.discover(eng, [].append)
+        self.assertEqual([one for _, _, one in eng.asked], [True, False, True, False])
+
+    def test_a_dry_run_makes_no_request(self):
+        with _server(_Handler) as (base, hits):
+            eng = self._eng(dry=True)
+            eng.store.add("live", base, "httpx", {"status": 200})
+            pipeline.only_tools(eng, ["ffuf", "feroxbuster"])
+            pipeline.discover(eng, [].append)
+            self.assertEqual(len(hits), 0)
+        rendered = " ".join(c for _, c in self._runs(eng))
+        self.assertNotIn("_front", rendered)                  # the real commands only
+        self.assertIn("ffuf -u " + base + "/FUZZ -w ", rendered)
+
+    class Refusing(_Handler):
+        """The pages to everybody but one fuzzer's own client, which is answered 403 on every path."""
+        routes = {"/": (200, "text/html", b"<html><body>front page</body></html>")}
+        refuses = "Fuzz Faster"                  # ffuf's User-Agent
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            agent = self.headers.get("User-Agent") or ""
+            self.server.hits.append((time.monotonic(), path, agent))
+            if agent.lower().startswith(self.refuses.lower()):
+                self.send_response(403)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", "7")
+                self.end_headers()
+                self.wfile.write(b"refused")
+                return
+            hit = self.routes.get(path)
+            if hit is None:
+                self.send_error(404)
+                return
+            self.send_response(hit[0])
+            self.send_header("Content-Type", hit[1])
+            self.send_header("Content-Length", str(len(hit[2])))
+            self.end_headers()
+            self.wfile.write(hit[2])
+
+    @unittest.skipUnless(shutil.which("ffuf"), "ffuf is not installed")
+    def test_with_the_real_ffuf(self):
+        with _server(self.Refusing) as (base, hits):
+            eng = self._eng()
+            eng.store.add("live", base, "httpx", {"status": 200})
+            pipeline.only_tools(eng, ["ffuf"])
+            log = []
+            self.assertIsNone(pipeline.discover(eng, log.append))
+            by_ffuf = [p for _, p, agent in hits if agent.startswith("Fuzz Faster")]
+        self.assertEqual(by_ffuf, ["/"])                    # the one request; no run on the wordlist
+        self.assertTrue(any(line.startswith(f"ffuf: not run on {base}: ") and "with 403, where httpx was "
+                             "answered 200" in line for line in log), log)
+
+    class RefusingFerox(Refusing):
+        refuses = "feroxbuster"                 # feroxbuster's User-Agent
+
+    @unittest.skipUnless(shutil.which("feroxbuster"), "feroxbuster is not installed")
+    def test_with_the_real_feroxbuster(self):
+        class Site(self.RefusingFerox):
+            pass
+
+        with _server(Site) as (base, hits):
+            eng = self._eng()
+            eng.store.add("live", base, "httpx", {"status": 200})
+            pipeline.only_tools(eng, ["feroxbuster"])
+            log = []
+            self.assertIsNone(pipeline.discover(eng, log.append))
+            by_ferox = [p for _, p, agent in hits if agent.lower().startswith("feroxbuster")]
+        self.assertLessEqual(len(by_ferox), 12)             # its start-up requests, and no run on the wordlist
+        self.assertIn("/", by_ferox)
+        self.assertTrue(any(line.startswith(f"feroxbuster: not run on {base}: ") and "with 403, where httpx "
+                             "was answered 200" in line for line in log), log)
+
+    def test_an_answer_from_an_earlier_run_is_not_read_again(self):
+        # feroxbuster appends to an output file that is there: a refusal recorded on an
+        # earlier run would have been read on every run since
+        with _server(_Handler) as (base, _):
+            eng = self._engagement(base, {})
+            (eng.dir / "recon/feroxbuster_front.json").write_text('{"type":"response","url":"' + base +
+                                                                  '/","status":403}\n')
+            pipeline.only_tools(eng, ["feroxbuster"])
+            log = []
+            pipeline.discover(eng, log.append)
+        self.assertFalse([line for line in log if "not run on" in line], log)
+        self.assertEqual([one for _, _, one in eng.asked], [True, False])
+
+
+class TestParallelDiscover(_Engagement):
+    """The discover stage runs one scheduler task per host, with a shared rate."""
+
+    def test_two_hosts_share_the_ceiling_and_a_dry_run_records_no_task(self):
+        eng = self._eng("domain: target.com\n", dry=True)
+        eng.workers = 2
+        eng.store.add("live", "http://a.target.com", "httpx", {"status": 200})
+        eng.store.add("live", "http://b.target.com", "httpx", {"status": 200})
+        pipeline.only_tools(eng, ["ffuf"])
+        log = []
+        pipeline.discover(eng, log.append)
+        cmds = [c for t, c in self._runs(eng) if t == "ffuf"]
+        self.assertEqual(len(cmds), 2)
+        self.assertTrue(all("-rate 75 " in c for c in cmds), cmds)
+        self.assertIn("discover: 2 host(s), 2 worker(s), 75/s each", log)
+        self.assertEqual(eng.store.task_rows(), [])      # a dry run writes no ledger
 
 
 class TestRedirects(_Engagement):
@@ -1499,7 +2120,8 @@ class TestOnlyTools(_Engagement):
         # a stage here could never be run on its own
         tools = config.load_tools()
         self.assertEqual(set(tools), set(pipeline.TOOL_STAGE) - pipeline.BUILT_IN)
-        self.assertEqual(pipeline.BUILT_IN, {"listing"})
+        self.assertEqual(pipeline.BUILT_IN,
+                         {"listing", "shodan", "censys", "dorks", "github-code"})
 
     def test_every_tool_that_needs_a_command_placeholder_gets_it(self):
         import string
@@ -1693,11 +2315,14 @@ class TestNothingFound(_Engagement):
     summary on stderr. And a tool that counted its own requests says whether
     "nothing found" means anything."""
 
-    def _probe(self, said="", **spec):
-        """A tool that exits 0, writes nothing, and prints `said` on stderr."""
+    def _probe(self, said="", seed=None, **spec):
+        """A tool that exits 0, writes nothing, and prints `said` on stderr. `seed` is
+        (kind, value, tool): an asset put in the store before the run."""
         # the braces of a JSON line mean a placeholder to the runner: doubled here
         command = ": > '{outfile}'; echo '" + said.replace("{", "{{").replace("}", "}}") + "' >&2"
         eng = self._eng()
+        if seed:
+            eng.store.add(*seed)
         eng.tools["probe"] = {"bin": "sh", "commands": [command], **spec}
         log, warnings = [], []
         with mock.patch.object(pipeline, "_LOG", log.append), \
@@ -1727,6 +2352,15 @@ class TestNothingFound(_Engagement):
         self.assertEqual(warnings, [])
         self.assertIn("nothing found)", log)
 
+    def test_a_legend_is_not_a_failure(self):
+        # dnsReaper explains its notation on every run: "x = error" in it made a clean
+        # run with nothing to take over a tool problem (13 Dec, on two profiles)
+        res, msg, log, warnings = self._probe(
+            "[ . = success, + = non-existent domain, x = error (likely rate-limiting)]\n"
+            "We found 0 takeovers, lucky you!\n...Thats all folks!")
+        self.assertEqual(warnings, [])
+        self.assertRegex(log, r"✓\[/green\] probe \(\d+\.\ds, nothing found\)")
+
     def test_requests_the_tool_counted_as_failed_make_an_empty_result_a_problem(self):
         res, msg, log, warnings = self._probe(_STATS_SILENT, stats=True)
         self.assertEqual(warnings, ["probe: no finding, and 2 error(s) on 1 request(s): the target did not "
@@ -1754,6 +2388,58 @@ class TestNothingFound(_Engagement):
             res, msg, log, warnings = self._probe(command, expect_output=True)
             self.assertEqual(warnings, [f"probe: wrote nothing in {res['secs']}s with exit 0: nothing to "
                                         f"report, or it failed without saying so — its command is in activity.log"])
+
+    def test_a_source_is_not_expected_to_come_back_empty_once_it_has_stored_something(self):
+        # gau on 13 Dec: 233 s and nothing written, an hour after 181 s had brought
+        # 46,702 — and it read exactly like a domain with nothing archived
+        res, msg, log, warnings = self._probe(expect_output_once_found=True)
+        self.assertEqual(warnings, [])                          # nothing for it here yet: found nothing
+        self.assertRegex(log, r"nothing found\)")
+        # what another tool stored says nothing about this one
+        res, msg, log, warnings = self._probe(expect_output_once_found=True,
+                                              seed=("url", "http://127.0.0.1/old", "another-tool"))
+        self.assertEqual(warnings, [])
+        res, msg, log, warnings = self._probe(expect_output_once_found=True,
+                                              seed=("url", "http://127.0.0.1/old", "probe"))
+        self.assertEqual(warnings, [f"probe: wrote nothing in {res['secs']}s, and 1 address(es) of this "
+                                    f"engagement were probe's on an earlier run: it may have been refused by "
+                                    f"its sources. Its stderr is in activity.log"])
+        # gau's verbose lines are information and warnings: none is a failure by itself
+        res, msg, log, warnings = self._probe(
+            'time="2026-12-14T08:13:46+05:30" level=info msg="fetching example.com" page=1 provider=wayback\n'
+            'time="2026-12-14T08:13:48+05:30" level=warning msg="example.com - failed to fetch alienvault(1): '
+            'API responded with non-200 status code" provider=otx')
+        self.assertEqual(warnings, [])
+        self.assertRegex(log, r"nothing found\)")
+
+    def test_an_archive_source_says_which_of_its_sources_did_not_answer(self):
+        # gau with --verbose, on a name with nothing archived (14 Dec): it names each
+        # source that did not answer, so "nothing found" no longer means "said nothing"
+        wayback = ('time="2026-12-14T08:12:44+05:30" level=info msg="fetching example.com" '
+                   'page=0 provider=wayback\n')
+        alien = ('time="2026-12-14T08:13:48+05:30" level=warning msg="example.com - failed to fetch '
+                 'alienvault(1): API responded with non-200 status code" provider=otx\n')
+        urlscan = ('time="2026-12-14T08:13:49+05:30" level=warning msg="example.com - failed to fetch '
+                   'urlscan(1): API responded with non-200 status code"\n')
+        pattern = {"source_failed": r"failed to fetch (\w+)"}
+        res, msg, log, warnings = self._probe(wayback + alien + alien + urlscan, **pattern)
+        self.assertEqual(warnings, [])                          # not a failure of the tool
+        self.assertIn("nothing found; 2 sources did not answer: alienvault, urlscan)", log)
+        res, msg, log, warnings = self._probe(wayback + alien, **pattern)
+        self.assertIn("nothing found; 1 source did not answer: alienvault)", log)
+        # the warning, when it has stored addresses here before, names them too
+        res, msg, log, warnings = self._probe(alien + urlscan, expect_output_once_found=True,
+                                              seed=("url", "http://127.0.0.1/old", "probe"), **pattern)
+        self.assertEqual(warnings, [f"probe: wrote nothing in {res['secs']}s, and 1 address(es) of this "
+                                    f"engagement were probe's on an earlier run: it may have been refused by "
+                                    f"its sources; 2 sources did not answer: alienvault, urlscan. Its stderr "
+                                    f"is in activity.log"])
+        # nothing to name: every source answered, the tool has no such key, or a pattern
+        # that does not compile
+        for said, spec in ((wayback, pattern), (alien, {}), (alien, {"source_failed": "("})):
+            res, msg, log, warnings = self._probe(said, **spec)
+            self.assertRegex(log, r"nothing found\)")
+            self.assertEqual(warnings, [])
 
 
 if __name__ == "__main__":

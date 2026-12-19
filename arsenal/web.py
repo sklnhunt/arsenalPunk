@@ -49,8 +49,16 @@ def get(eng, url: str, limit: int | None = None, timeout: int = 20) -> tuple[byt
     The scope is checked here, before the request, and not only where the caller
     built its list: whatever else is missed, nothing of arsenal's own is sent
     outside the engagement."""
+    body, answered, _ = fetch(eng, url, limit, timeout)
+    return body, answered
+
+
+def fetch(eng, url: str, limit: int | None = None, timeout: int = 20) -> tuple[bytes, str, str]:
+    """As `get`, and third what it was served as: the content type without its
+    parameters, in lower case (`text/html`)."""
     if not eng.scope.allows(url):
         raise OutOfScope(f"{url} is outside the scope of this engagement")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with _opener(eng).open(req, timeout=timeout) as resp:
-        return resp.read() if limit is None else resp.read(limit), resp.geturl()
+        served = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        return (resp.read() if limit is None else resp.read(limit), resp.geturl(), served)

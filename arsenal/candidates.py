@@ -148,6 +148,17 @@ def plausible_endpoint_path(path: str) -> bool:
     return bool(_CLEAN_PATH.fullmatch(path)) and not _embedded_extension(path)
 
 
+def wrong_scheme(url: str) -> bool:
+    """`https://host:80/…` and `http://host:443/…`: a port that does not match the
+    scheme. Archives hold such addresses, and no server answers them as written. On
+    13 Dec three of them in a row ended a crawl as "no longer accepts connections"."""
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return True
+    return (p.scheme, p.port) in {("https", 80), ("http", 443)}
+
+
 def crawl_seeds(eng, live: list[str]) -> list[str]:
     """Clean in-scope endpoints already in the store, for the crawler to start from
     besides the front page. On testasp.vulnweb.com the root answers 500, so a crawl
@@ -205,6 +216,8 @@ def _analyze(eng) -> dict:
             continue        # never a real URL of this app: kept out of every list
         if not eng.scope.allows(u):
             continue        # stored while the scope covered it, or by a wider one: not this engagement's
+        if wrong_scheme(u):
+            continue        # never answered as written: nothing to test, nothing to send
         if TRANSPORT.search(p.path):
             continue        # a fresh URL per poll, nothing in it to test
         path = (p.path or "/").lower()

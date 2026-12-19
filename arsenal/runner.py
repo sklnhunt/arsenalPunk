@@ -5,6 +5,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import json
 from pathlib import Path
@@ -32,17 +33,20 @@ class Runner:
         self.eng_dir = Path(eng_dir)
         self.dry_run = dry_run
         self.log_path = self.eng_dir / "activity.log"
+        self._log_lock = threading.Lock()
 
     def _log(self, record: dict):
         record["ts"] = datetime.now(timezone.utc).isoformat()
-        with open(self.log_path, "a", encoding="utf-8") as fh:
+        # The scheduler runs tasks in threads; one JSON line at a time.
+        with self._log_lock, open(self.log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record) + "\n")
 
     @staticmethod
     def have(binary: str) -> bool:
         return shutil.which(binary) is not None
 
-    def run(self, tool: str, template: str, subs: dict, timeout: int = 1800) -> dict:
+    def run(self, tool: str, template: str, subs: dict, timeout: int = 1800,
+            capture: bool = False) -> dict:
         """Render a command template and execute it. Returns a result dict with
         rc, secs, stdout_tail, stderr_tail and (on failure) error."""
         cmd = template.format(**subs)
@@ -71,9 +75,15 @@ class Runner:
                     out, err = "", ""
                 res = {"tool": tool, "cmd": cmd, "rc": -1, "error": "timeout",
                        "stderr_tail": (err or "")[-2000:]}
+                if capture:
+                    res["stdout"] = out or ""
+                    res["stderr"] = err or ""
             else:
                 res = {"tool": tool, "cmd": cmd, "rc": proc.returncode,
                        "stdout_tail": (out or "")[-2000:], "stderr_tail": (err or "")[-2000:]}
+                if capture:
+                    res["stdout"] = out or ""
+                    res["stderr"] = err or ""
         except Exception as e:  # noqa: BLE001
             res = {"tool": tool, "cmd": cmd, "rc": -1, "error": str(e), "stderr_tail": ""}
         res["secs"] = round(time.time() - started, 1)

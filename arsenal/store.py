@@ -32,6 +32,40 @@ CREATE TABLE IF NOT EXISTS meta (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL           -- e.g. the profile the stages were last run with
 );
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id    TEXT PRIMARY KEY,
+    stage      TEXT,
+    kind       TEXT,
+    target     TEXT,
+    host       TEXT,
+    status     TEXT,                   -- running|done|failed
+    started    REAL,
+    finished   REAL,
+    error      TEXT,
+    data       TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY,
+    ts         REAL NOT NULL,
+    task_id    TEXT,
+    kind       TEXT NOT NULL,
+    message    TEXT,
+    data       TEXT
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    task_id    TEXT PRIMARY KEY,
+    capability TEXT NOT NULL,
+    target     TEXT NOT NULL,
+    params     TEXT NOT NULL,
+    risk       TEXT NOT NULL,
+    status     TEXT NOT NULL,          -- pending|approved|rejected|done|failed
+    requested  REAL NOT NULL,
+    decided    REAL,
+    decided_by TEXT,
+    command    TEXT,
+    evidence   TEXT,
+    error      TEXT
+);
 """
 
 
@@ -116,6 +150,14 @@ class Store:
             rows = self.db.execute("SELECT kind, COUNT(*) c FROM assets GROUP BY kind").fetchall()
             return {r["kind"]: r["c"] for r in rows}
 
+    def stored_by(self, tool: str) -> int:
+        """How many assets in the store `tool` has reported, on any run. A source that
+        has stored nothing here yet may come back empty from a target with nothing for
+        it, and one that has may not (tools.yaml: expect_output_once_found)."""
+        with self._lock:
+            return self.db.execute("SELECT COUNT(*) c FROM provenance WHERE tool=?",
+                                   (tool,)).fetchone()["c"]
+
     def rewrite(self, kind: str, tool: str, decide) -> int:
         """Rethink the `kind` assets that `tool` reported, oldest first. `decide(value,
         data)` returns "drop", the (kind, value) the asset has from now on, or None
@@ -189,6 +231,131 @@ class Store:
         with self._lock:
             r = self.db.execute("SELECT status FROM stage_runs WHERE stage=?", (stage,)).fetchone()
             return r["status"] if r else None
+
+    # ---- the task/event ledger: a record of work for the scheduler and, later, the
+    # agent layer. Stage status stays the unit of resume for now.
+    def task_started(self, task_id: str, stage: str, kind: str, target: str | None = None,
+                     host: str | None = None, data: dict | None = None):
+        with self._lock:
+            now = time.time()
+            payload = json.dumps(data or {})
+            self.db.execute(
+                "INSERT INTO tasks(task_id,stage,kind,target,host,status,started,data) "
+                "VALUES(?,?,?,?,?,'running',?,?) "
+                "ON CONFLICT(task_id) DO UPDATE SET stage=excluded.stage, kind=excluded.kind, "
+                "target=excluded.target, host=excluded.host, status='running', "
+                "started=excluded.started, finished=NULL, error=NULL, data=excluded.data",
+                (task_id, stage, kind, target, host, now, payload),
+            )
+            self.db.execute(
+                "INSERT INTO events(ts,task_id,kind,message,data) VALUES(?,?,?,?,?)",
+                (now, task_id, "task.started", kind, payload),
+            )
+            self.db.commit()
+
+    def task_finished(self, task_id: str, status: str, error: str | None = None):
+        with self._lock:
+            now = time.time()
+            error = str(error)[:2000] if error else None
+            self.db.execute(
+                "UPDATE tasks SET status=?, finished=?, error=? WHERE task_id=?",
+                (status, now, error, task_id),
+            )
+            self.db.execute(
+                "INSERT INTO events(ts,task_id,kind,message,data) VALUES(?,?,?,?,?)",
+                (now, task_id, "task.finished", status,
+                 json.dumps({"error": error} if error else {})),
+            )
+            self.db.commit()
+
+    def add_event(self, kind: str, message: str, task_id: str | None = None,
+                  data: dict | None = None):
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO events(ts,task_id,kind,message,data) VALUES(?,?,?,?,?)",
+                (time.time(), task_id, kind, message, json.dumps(data or {})),
+            )
+            self.db.commit()
+
+    def task_rows(self) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT task_id,stage,kind,target,host,status,started,finished,error,data "
+                "FROM tasks ORDER BY started, task_id").fetchall()
+            return [{
+                "task_id": r["task_id"], "stage": r["stage"], "kind": r["kind"],
+                "target": r["target"], "host": r["host"], "status": r["status"],
+                "started": r["started"], "finished": r["finished"], "error": r["error"],
+                "data": json.loads(r["data"] or "{}"),
+            } for r in rows]
+
+    # ---- approval queue for intrusive/exploit capabilities
+    def request_approval(self, task_id: str, capability: str, target: str,
+                         params: dict, risk: str, command: str):
+        with self._lock:
+            now = time.time()
+            payload = json.dumps(params or {})
+            self.db.execute(
+                "INSERT INTO approvals(task_id,capability,target,params,risk,status,"
+                "requested,command) VALUES(?,?,?,?,?,'pending',?,?)",
+                (task_id, capability, target, payload, risk, now, command),
+            )
+            self.db.execute(
+                "INSERT INTO events(ts,task_id,kind,message,data) VALUES(?,?,?,?,?)",
+                (now, task_id, "approval.requested", capability,
+                 json.dumps({"target": target, "risk": risk, "params": params})),
+            )
+            self.db.commit()
+
+    def approval(self, task_id: str) -> dict | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT task_id,capability,target,params,risk,status,requested,decided,"
+                "decided_by,command,evidence,error FROM approvals WHERE task_id=?",
+                (task_id,)).fetchone()
+            return self._approval_row(row) if row else None
+
+    def approvals(self, status: str | None = None) -> list[dict]:
+        with self._lock:
+            if status is None:
+                rows = self.db.execute(
+                    "SELECT task_id,capability,target,params,risk,status,requested,decided,"
+                    "decided_by,command,evidence,error FROM approvals "
+                    "ORDER BY requested DESC").fetchall()
+            else:
+                rows = self.db.execute(
+                    "SELECT task_id,capability,target,params,risk,status,requested,decided,"
+                    "decided_by,command,evidence,error FROM approvals WHERE status=? "
+                    "ORDER BY requested DESC", (status,)).fetchall()
+            return [self._approval_row(r) for r in rows]
+
+    @staticmethod
+    def _approval_row(row) -> dict:
+        return {
+            "task_id": row["task_id"], "capability": row["capability"],
+            "target": row["target"], "params": json.loads(row["params"] or "{}"),
+            "risk": row["risk"], "status": row["status"],
+            "requested": row["requested"], "decided": row["decided"],
+            "decided_by": row["decided_by"], "command": row["command"],
+            "evidence": row["evidence"], "error": row["error"],
+        }
+
+    def decide_approval(self, task_id: str, status: str, operator: str | None = None,
+                        error: str | None = None, evidence: str | None = None):
+        with self._lock:
+            now = time.time()
+            error = str(error)[:2000] if error else None
+            self.db.execute(
+                "UPDATE approvals SET status=?, decided=?, decided_by=?, "
+                "error=COALESCE(?,error), evidence=COALESCE(?,evidence) WHERE task_id=?",
+                (status, now, operator, error, evidence, task_id),
+            )
+            self.db.execute(
+                "INSERT INTO events(ts,task_id,kind,message,data) VALUES(?,?,?,?,?)",
+                (now, task_id, "approval.decided", status,
+                 json.dumps({"by": operator, "error": error, "evidence": evidence})),
+            )
+            self.db.commit()
 
     def close(self):
         with self._lock:

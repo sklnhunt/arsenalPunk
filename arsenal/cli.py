@@ -1,5 +1,6 @@
 """arsenal command-line interface."""
 from __future__ import annotations
+import os
 import sys
 from pathlib import Path
 import rich.markup
@@ -7,7 +8,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import config, pipeline, versions
+from . import approvals, capabilities, config, pipeline, versions
 from .engagement import Engagement
 from . import integrations, report as report_mod
 from .candidates import write_candidates
@@ -45,6 +46,9 @@ out_of_scope:
 rate_limit: 100        # hard ceiling (req/s); profiles may go lower, never higher
 # wordlist:            # override the profile wordlist if you want
 # resolvers:           # path to a trusted resolvers list
+
+# nuclei:              # template folders or files this engagement never runs, whatever
+#   exclude: [http/default-logins]   # the profile selects (shown by `arsenal status`)
 
 ai:
   allowed: false       # set true ONLY when the client approves AI use
@@ -86,6 +90,8 @@ def run(name: str, profile: str = typer.Option("standard", "--profile", "-p"),
         stage: str = typer.Option(None, "--stage", "-s", help="run one stage only"),
         tool: list[str] = typer.Option(None, "--tool",
                                        help="run only this tool (or step: listing) inside its stage; repeatable"),
+        workers: int = typer.Option(None, "--workers", "-w",
+                                    help="hosts content discovery handles at once (default: the profile's)"),
         force: bool = typer.Option(False, "--force"),
         dry: bool = typer.Option(False, "--dry-run")):
     """Run the full pipeline (or a single --stage, or one --tool inside its stage).
@@ -97,6 +103,11 @@ def run(name: str, profile: str = typer.Option("standard", "--profile", "-p"),
     was: a full run runs the tools that did not. --dry-run prints the commands and
     writes nothing: no stage is marked, and no tool's output is filed."""
     eng = _eng(name, profile, dry)
+    if workers is not None:
+        if workers < 1:
+            con.print("[red]--workers must be 1 or more[/red]")
+            raise typer.Exit(1)
+        eng.workers = workers
     stages = [stage] if stage else pipeline.STAGES
     for st in stages:
         if st not in pipeline.STAGES:
@@ -140,6 +151,21 @@ def status(name: str):
     for st in pipeline.STAGES:
         t.add_row(st, eng.store.stage_status(st) or "-")
     con.print(t)
+    # what a run of this engagement will hold to: the settings that send or stop traffic
+    s = Table(title="scope.yaml")
+    s.add_column("setting"); s.add_column("value")
+    s.add_row("domain", str(eng.scope_cfg.get("domain")))
+    if eng.scope_cfg.get("ports"):
+        s.add_row("ports", f"{eng.scope_cfg['ports']}   # naabu scans these instead of its top 1,000")
+    s.add_row("rate_limit", f"{eng.rate} a second   # the profile's {eng.profile.get('rate')}, capped")
+    try:
+        own = pipeline.nuclei_own_exclusions(eng)
+    except ValueError as e:
+        s.add_row("nuclei never runs", f"[red]{e}[/red]")
+    else:
+        if own:
+            s.add_row("nuclei never runs", ", ".join(own))
+    con.print(s)
     c = eng.store.counts()
     ct = Table(title="assets")
     ct.add_column("kind"); ct.add_column("count", justify="right")
@@ -235,8 +261,62 @@ def doctor(profile: str = typer.Option("standard", "--profile")):
     rs = config.resolve_path("wordlists/dns/resolvers-trusted.txt")
     con.print(f"wordlist ({profile}): {'[green]ok[/green]' if wl.exists() else '[red]MISSING[/red]'} {wl}")
     con.print(f"resolvers: {'[green]ok[/green]' if rs.exists() else '[red]MISSING[/red]'} {rs}")
+    # external intelligence: never print a key value
+    try:
+        keys = config.load_keys()
+    except Exception:           # noqa: BLE001 — a YAML error can quote a secret
+        con.print(f"external keys: [red]could not read {config.keys_path()}[/red] "
+                  f"(expected a mapping of provider names to keys)")
+        keys = {}
+    else:
+        con.print(f"external keys: {config.keys_path()}")
+        kp = config.keys_path()
+        if kp.exists():
+            try:
+                mode = kp.stat().st_mode & 0o777
+                if mode & 0o077:
+                    con.print(f"  [yellow]readable by group/others ({oct(mode)}): chmod 600 {kp}[/yellow]")
+            except OSError:
+                pass
+
+    def has(*parts):
+        value = keys
+        for part in parts:
+            if not isinstance(value, dict):
+                return False
+            value = value.get(part)
+        return bool(value)
+
+    kt = Table(title="external intelligence")
+    kt.add_column("source"); kt.add_column("status")
+    for name, ok in (
+            ("shodan", has("shodan")),
+            ("google dorks", has("google", "api_key") and has("google", "cx")),
+            ("github code", has("github"))):
+        kt.add_row(name, "[green]ok[/green]" if ok else "[yellow]no key (skipped)[/yellow]")
+    censys = keys.get("censys") if isinstance(keys, dict) else None
+    censys_tier = (str(censys.get("tier") or "").strip().lower()
+                   if isinstance(censys, dict) else "")
+    tier_note = f", tier {censys_tier}" if censys_tier else ", tier unset"
+    if isinstance(censys, str) and censys.strip():
+        censys_state = "[yellow]PAT set; no organization_id (Censys skipped)[/yellow]"
+    elif isinstance(censys, dict) and (censys.get("personal_access_token") or censys.get("token")):
+        if censys.get("organization_id") or censys.get("org_id"):
+            censys_state = f"[green]ok (PAT, organization_id set{tier_note})[/green]"
+        else:
+            censys_state = (f"[yellow]PAT set; no organization_id (Censys skipped)"
+                            f"{tier_note}[/yellow]")
+    elif (isinstance(censys, dict) and censys.get("api_id")
+          and censys.get("api_secret")):
+        censys_state = (f"[green]ok (legacy API ID/secret, PAT preferred"
+                        f"{tier_note})[/green]")
+    else:
+        censys_state = "[yellow]no key (skipped)[/yellow]"
+    kt.add_row("censys", censys_state)
+    con.print(kt)
+    con.print("  dorks: the query list is written either way; a search engine API key runs it")
     # what the profile's scan stage will run
-    fake = type("Eng", (), {"profile": profiles[profile]})()
+    fake = type("Eng", (), {"profile": profiles[profile], "scope_cfg": {}})()
     root = pipeline._nuclei_templates_root()
     if root is None:
         con.print(f"nuclei templates: [red]MISSING[/red] (not under {pipeline._NUCLEI_ROOTS[0]}; run `nuclei -ut`)")
@@ -289,6 +369,89 @@ def version():
     """Print the arsenal version."""
     from . import __version__
     con.print(f"arsenal {__version__}")
+
+
+@app.command("capabilities")
+def capabilities_list(stage: str = typer.Option(None, "--stage", "-s")):
+    """List the registered capabilities, their risk tier and approval rule."""
+    table = Table(title="capabilities")
+    table.add_column("id"); table.add_column("stage"); table.add_column("risk")
+    table.add_column("approval"); table.add_column("description")
+    for cap in sorted(capabilities.registry().values(), key=lambda c: (c.stage, c.id)):
+        if stage and cap.stage != stage:
+            continue
+        table.add_row(cap.id, cap.stage, cap.risk,
+                      "[yellow]required[/yellow]" if cap.approval else "auto",
+                      cap.description)
+    con.print(table)
+
+
+@app.command()
+def request(name: str, capability: str = typer.Option(..., "--capability", "-c"),
+            target: str = typer.Option(..., "--target", "-t"),
+            param: str = typer.Option(None, "--param")):
+    """Record an intrusive/exploit request. Nothing runs until it is approved."""
+    eng = _eng(name)
+    try:
+        row = approvals.request(eng, capability, target,
+                                {"param": param} if param else {})
+    except ValueError as e:
+        con.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    con.print(f"[yellow]pending[/yellow] {row['task_id']}")
+    con.print(f"  capability: {row['capability']} ({row['risk']})")
+    con.print(f"  target: {row['target']}")
+    con.print(f"  command: {row['command']}")
+    con.print(f"  approve with: arsenal approve {name} {row['task_id']}")
+
+
+@app.command("approvals")
+def approvals_list(name: str, all_: bool = typer.Option(False, "--all")):
+    """List pending approval requests, or all of them with --all."""
+    eng = _eng(name)
+    rows = approvals.list_pending(eng, None if all_ else "pending")
+    if not rows:
+        con.print("no approval requests" if all_ else "no pending approval requests")
+        return
+    table = Table(title="approval requests")
+    table.add_column("task"); table.add_column("capability")
+    table.add_column("risk"); table.add_column("status"); table.add_column("target")
+    for row in rows:
+        table.add_row(row["task_id"], row["capability"], row["risk"],
+                      row["status"], row["target"])
+    con.print(table)
+
+
+@app.command()
+def approve(name: str, task_id: str,
+            operator: str = typer.Option(None, "--operator")):
+    """Approve and run one request. This is the human trigger for the action."""
+    eng = _eng(name)
+    con.print(f"running [bold]{task_id}[/bold] …")
+    try:
+        row = approvals.approve(eng, task_id, operator or os.environ.get("USER"))
+    except ValueError as e:
+        con.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    if row["status"] == "done":
+        con.print(f"[green]{task_id} done[/green] — evidence: {row['evidence']}")
+    else:
+        con.print(f"[red]{task_id} {row['status']}[/red]: {row['error']} "
+                  f"— evidence: {row['evidence']}")
+        raise typer.Exit(1)
+
+
+@app.command()
+def reject(name: str, task_id: str,
+           operator: str = typer.Option(None, "--operator")):
+    """Reject one pending request; nothing is run."""
+    eng = _eng(name)
+    try:
+        row = approvals.reject(eng, task_id, operator or os.environ.get("USER"))
+    except ValueError as e:
+        con.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    con.print(f"{task_id} {row['status']}")
 
 
 def main():

@@ -171,7 +171,7 @@ class TestCheck(unittest.TestCase):
     TOOLS = {"jsluice": {"bin": "jsluice", "validated_with": "v0.1.0"},
              "jsluice-strings": {"bin": "jsluice"},                # shares the binary and its pin
              "nuclei": {"bin": "nuclei", "validated_with": "3.11.1"},
-             "graphw00f": {"bin": "graphw00f"}}
+             "tlsx": {"bin": "tlsx"}}
 
     def _check(self, installed):
         """installed: {binary: version as read, or None when it cannot be read}."""
@@ -185,25 +185,25 @@ class TestCheck(unittest.TestCase):
     def test_a_tool_without_its_own_pin_takes_that_of_the_tool_with_the_same_binary(self):
         self.assertEqual(versions.validated_with(self.TOOLS, "jsluice-strings"), "0.1.0")
         self.assertEqual(versions.validated_with(self.TOOLS, "jsluice"), "0.1.0")
-        self.assertIsNone(versions.validated_with(self.TOOLS, "graphw00f"))
+        self.assertIsNone(versions.validated_with(self.TOOLS, "tlsx"))
 
     def test_every_state(self):
-        rows = self._check({"jsluice": "0.1.0", "nuclei": "3.12.0", "graphw00f": None})
+        rows = self._check({"jsluice": "0.1.0", "nuclei": "3.12.0", "tlsx": None})
         self.assertEqual({r["tool"]: r["state"] for r in rows},
                          {"jsluice": "ok", "jsluice-strings": "ok", "nuclei": "differs",
-                          "graphw00f": "unknown"})
+                          "tlsx": "unknown"})
         by_tool = {r["tool"]: r for r in rows}
         self.assertEqual((by_tool["nuclei"]["version"], by_tool["nuclei"]["validated"]), ("3.12.0", "3.11.1"))
         self.assertTrue(all(r["installed"] for r in rows))
 
     def test_missing_and_never_validated(self):
-        states = {r["tool"]: r["state"] for r in self._check({"graphw00f": "1.0"})}
+        states = {r["tool"]: r["state"] for r in self._check({"tlsx": "1.0"})}
         self.assertEqual(states, {"jsluice": "missing", "jsluice-strings": "missing",
-                                  "nuclei": "missing", "graphw00f": "unpinned"})
+                                  "nuclei": "missing", "tlsx": "unpinned"})
 
     def test_a_warning_per_tool_of_another_version_than_the_validated_one(self):
         with mock.patch.object(versions, "check", return_value=self._check(
-                {"jsluice": "0.1.0", "nuclei": "3.12.0", "graphw00f": None})):
+                {"jsluice": "0.1.0", "nuclei": "3.12.0", "tlsx": None})):
             self.assertEqual(versions.warnings(self.TOOLS), [
                 "nuclei 3.12.0 is installed; its template and parser were validated with 3.11.1"])
 

@@ -145,13 +145,30 @@ gau:
   aggregates: urls
   validated_with: "2.2.4"
   version_args: ["--version"]
+  # `--subs`: the names under the domain as well as the domain itself, as waymore is
+  # asked. Without it gau never looked at the names subfinder found: on 13 Dec its
+  # 46,702 addresses were all of the apex and its www.
+  # `--verbose`: gau says on stderr which source it is asking, page by page, and what
+  # each answered. Without it a run that wrote nothing in 233 s — an hour after 181 s
+  # had brought 46,702 — said nothing at all, and looked exactly like a domain with
+  # nothing archived (13 Dec). Its verbose lines are information and warnings, and are
+  # not read as failures.
+  # expect_output_once_found: gau may come back empty from a target with nothing
+  # archived (108 s and nothing, for a name that does not resolve, 11 Dec), but not
+  # from one it has stored addresses for before: then empty is a warning.
+  expect_output_once_found: true
+  # source_failed: what gau says of a source of its own that did not answer (with
+  # --verbose). Not a failure of gau — a name with nothing archived has one or two too
+  # — so "nothing found" stands; the line then says which did not answer.
+  source_failed: 'failed to fetch (\w+)'
   commands:
-    - "gau --threads {threads} --o {outfile} {domain}"
+    - "gau --threads {threads} --subs --verbose --o {outfile} {domain}"
 
 waymore:
   bin: waymore
   aggregates: urls
   validated_with: "8.9"
+  expect_output_once_found: true   # as gau: empty is a warning once it has stored addresses here
   commands:
     - "waymore -i {domain} -mode U -oU {outfile}"
 
@@ -159,6 +176,7 @@ urlfinder:
   bin: urlfinder
   aggregates: urls
   validated_with: "0.0.3"
+  expect_output_once_found: true   # as gau: empty is a warning once it has stored addresses here
   commands:
     - "urlfinder -d {domain} -silent -o {outfile}"
 
@@ -289,6 +307,12 @@ ffuf:
   validated_with: "2.1.0-dev"       # what `ffuf -V` prints; built from module v2.3.0
   version_args: ["-V"]
   sends_traffic: true
+  # refusal_check: one request to the front page with ffuf's own client, before the
+  # real run. A CDN can refuse a fuzzer on sight and answer every path the same way,
+  # and `-ac` then filters the lot: "0 paths found", as on four of five hosts on 13 Dec
+  # (Akamai; 279-324 s each). `{probe}` is a wordlist arsenal writes with one empty
+  # line, so that FUZZ is the front page itself (pipeline._refused).
+  refusal_check: "ffuf -u {target}/FUZZ -w {probe} -se -mc all -rate {rate} -t {threads} -of json -o {outfile} -s"
   commands:
     - "ffuf -u {target}/FUZZ -w {wordlist} -ac -mc all -fc 404 -rate {rate} -t {threads} -of json -o {outfile} -s"
 
@@ -298,6 +322,12 @@ feroxbuster:
   validated_with: "2.14.0"
   version_args: ["--version"]
   sends_traffic: true
+  # refusal_check: as ffuf's. feroxbuster asks for the site root by itself at the start
+  # of any run, so this is a run with a one-word list (`{probe}`): about five requests.
+  # `--dont-filter`: refused on every path, feroxbuster filters the answers itself
+  # ("Auto-filtering found 404-like response") and its output then says nothing of the
+  # front page. Without the filter every answer is reported, and the root's is read.
+  refusal_check: "feroxbuster -u {target} -w {probe} --depth 1 --rate-limit {rate} -t {threads} --json -o {outfile} -q --dont-filter"
   # --depth 4 is the ceiling; the pipeline lowers it to the profile's fuzz_depth
   # (quick: 1, standard: 2, deep: 4). Recursion multiplies requests per directory.
   commands:
@@ -328,20 +358,6 @@ tlsx:
   # never validated: it has only run on plain-http targets, so its parser has seen no real output
   commands:
     - "tlsx -l {infile} -silent -json -cipher -tls-version -expired -self-signed -mismatched -o {outfile}"
-
-graphw00f:
-  bin: graphw00f
-  aggregates: graphql
-  sends_traffic: true
-  commands:
-    - "graphw00f -d -f -t {target} -o {outfile}"
-
-wpscan:
-  bin: wpscan
-  aggregates: wordpress
-  sends_traffic: true
-  commands:
-    - "wpscan --url {target} --format json -o {outfile} --random-user-agent"
 
 nuclei:
   bin: nuclei

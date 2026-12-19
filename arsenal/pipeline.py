@@ -10,19 +10,22 @@ import os
 import re
 import signal
 import socket
+import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
 
-from . import web
-from .candidates import (CONTROL, JUNK, TRANSPORT, crawl_seeds, plausible_endpoint_path)
+from . import surface, web
+from .candidates import (CONTROL, JUNK, TRANSPORT, crawl_seeds, plausible_endpoint_path, wrong_scheme)
 from .parsers import _NUCLEI_VULN, _strip_default_port
+from .scheduler import Scheduler, Task
 from .scope import Scope
 
-STAGES = ["passive", "active", "crawl", "discover", "scan"]
+STAGES = ["passive", "surface", "active", "crawl", "discover", "scan"]
 
 # Tools per stage, in the order the stage runs them. Overlapping tools are
 # intentional: results are merged+deduped. `listing` is not a tool in tools.yaml but
@@ -30,13 +33,14 @@ STAGES = ["passive", "active", "crawl", "discover", "scan"]
 STAGE_TOOLS = {
     "passive":  ["asnmap", "subfinder", "amass", "theHarvester", "dnsreaper",
                  "gau", "waymore", "urlfinder", "trufflehog"],
+    "surface":  ["shodan", "censys", "dorks", "github-code"],
     "active":   ["alterx", "puredns", "dnsx", "naabu", "nmap", "httpx"],
     "crawl":    ["katana", "jsluice", "jsluice-strings", "jsluice-methods", "jsluice-secrets",
                  "xnLinkFinder"],
-    "discover": ["ffuf", "feroxbuster", "arjun", "listing", "wafw00f", "tlsx", "graphw00f", "wpscan"],
+    "discover": ["ffuf", "feroxbuster", "arjun", "listing", "wafw00f", "tlsx"],
     "scan":     ["nuclei", "dalfox"],
 }
-BUILT_IN = {"listing"}
+BUILT_IN = {"listing", "shodan", "censys", "dorks", "github-code"}
 TOOL_STAGE = {tool: stage for stage, tools in STAGE_TOOLS.items() for tool in tools}
 
 
@@ -141,6 +145,10 @@ _FAILED_IN = re.compile(
 _CHATTER = re.compile(
     r"^\W*(?:inf|info|wrn|warn|warning|dbg|debug|verbose|ver|notice)\b|"
     r"\blevel=(?:info|warn|warning|debug|trace)\b", re.I)
+# …and a line that explains a notation. dnsReaper prints its legend, `[ . = success,
+# + = non-existent domain, x = error (likely rate-limiting)]`, on every run, and "error"
+# in it made a clean run with nothing to take over a tool problem (13 Dec, twice).
+_LEGEND = re.compile(r"(?:^|[\s,\[])(\S) = \S.*(?:^|[\s,\[])(\S) = \S")
 
 
 def _stats_line(line: str) -> dict | None:
@@ -181,9 +189,28 @@ def _failures(stderr: str) -> list[str]:
     lines = []
     for line in (stderr or "").splitlines()[-40:]:
         text = line.strip()
-        if text and not _CHATTER.search(text) and not _stats_line(text) and _FAILED_IN.search(text):
+        if (text and not _CHATTER.search(text) and not _LEGEND.search(text)
+                and not _stats_line(text) and _FAILED_IN.search(text)):
             lines.append(text)
     return lines
+
+
+def _not_answered(tool: str, spec: dict, stderr: str) -> str:
+    """`; 2 sources did not answer: alienvault, urlscan` for a tool that says which of its
+    own sources did not (tools.yaml: source_failed, a pattern with the source's name in
+    it). It is not a failure of the tool — a name with nothing archived has a source or two
+    that do not answer — so "nothing found" stands, and says what it is made of. A pattern
+    that does not compile is ignored: it would only have added a note."""
+    pattern = spec.get("source_failed")
+    if not pattern:
+        return ""
+    try:
+        failed = sorted(set(re.findall(pattern, stderr or "")))
+    except re.error:
+        return ""
+    if not failed:
+        return ""
+    return f"; {len(failed)} source{'s' if len(failed) > 1 else ''} did not answer: {', '.join(failed)}"
 
 
 def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800, step=None):
@@ -235,6 +262,16 @@ def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800, step=Non
         # it counted its own requests: too many failed for "nothing found" to mean anything
         _warn(tool, f"no finding, and {failed_requests}: the target did not answer it as it "
                     f"should have. Look at the target, then re-run with --force")
+    elif out_empty and spec.get("expect_output_once_found") and eng.store.stored_by(tool):
+        # A source may come back empty from a target with nothing for it (11 Dec: gau,
+        # 108 s and nothing, for a name that does not resolve). Not from one it has
+        # stored addresses for before: then it most likely was refused, and said
+        # nothing (13 Dec: gau wrote nothing in 233 s, an hour after 181 s brought
+        # 46,702). tools.yaml: expect_output_once_found.
+        was = eng.store.stored_by(tool)
+        _warn(tool, f"wrote nothing in {secs}s, and {was} address(es) of this engagement were {tool}'s "
+                    f"on an earlier run: it may have been refused by its sources"
+                    f"{_not_answered(tool, spec, stderr)}. Its stderr is in activity.log")
     elif out_empty and spec.get("expect_output"):
         # a tool that always writes output (tools.yaml: expect_output) went quiet with
         # exit 0 and no stderr — otherwise indistinguishable from a clean run
@@ -242,7 +279,7 @@ def _run_tool(eng, tool: str, template: str, extra: dict, timeout=1800, step=Non
                     f"without saying so — its command is in activity.log")
     elif out_empty:
         # Nothing written, nothing wrong on stderr: the tool ran and found nothing.
-        _LOG(f"  [green]✓[/green] {label} ({secs}s, nothing found)")
+        _LOG(f"  [green]✓[/green] {label} ({secs}s, nothing found{_not_answered(tool, spec, stderr)})")
     else:
         _LOG(f"  [green]✓[/green] {label} ({secs}s)")
     return res, None
@@ -504,6 +541,55 @@ def _scope_addresses(eng) -> list[str]:
     return sorted(eng.store.values("ip", tool="scope"))
 
 
+# ---------------- names served through a CDN ----------------
+# CNAME suffixes of shared CDN edges. A name whose chain ends in one of them resolves
+# to the CDN's address, not the target's, and a port found there is the CDN's port: it
+# says nothing about the target. So naabu leaves the name out, and nmap — which reads
+# the ports naabu stored, on any run — never sees a port on that address. naabu's own
+# -exclude-cdn goes by address ranges and did not know an Akamai edge (on 13 Dec it
+# started a 1,000-port scan of an address other sites share, and the ports were named
+# by hand instead); nmap then ran -sV -sC on the edges of three of the five names an
+# engagement was scoped to. httpx still asks the name for web pages: it is in scope.
+_CDN = ("akamaiedge.net", "akamaiedge-st.net", "edgekey.net", "edgesuite.net", "akamaihd.net",
+        "akamai.net", "akamaized.net",                           # Akamai
+        "cloudfront.net",                                        # Amazon CloudFront
+        "fastly.net", "fastlylb.net",                            # Fastly
+        "azurefd.net", "azureedge.net", "msecnd.net",            # Azure Front Door and CDN
+        "cdn.cloudflare.net", "b-cdn.net", "kxcdn.com", "llnwd.net", "sucuridns.com",
+        "stackpathdns.com", "edgio.net")
+
+
+def _in_cdn(name: str) -> str | None:
+    """The CDN suffix `name`'s chain ends in, by whole label: `notedgekey.net` and
+    `edgekey.net.example.com` are not `edgekey.net`."""
+    n = name.lower().rstrip(".")
+    for suffix in _CDN:
+        if n == suffix or n.endswith("." + suffix):
+            return suffix
+    return None
+
+
+def _cdn_fronted(eng) -> tuple[dict[str, str], set[str], set[str]]:
+    """(name → the CDN suffix its CNAME chain ends in, every name served through a CDN,
+    the IPv4 addresses those names resolve to).
+    Read from the records dnsx stored (`resolved` rows: `cname`, `a`), so a dry run,
+    where dnsx does not run, knows only what an earlier real run stored.
+    A name goes into the second set also when it has no CNAME of its own but shares an
+    address with one that has: it is the same edge. An address is returned so that nmap
+    leaves out ports an earlier run found on it."""
+    fronted, addresses = {}, {}
+    for r in eng.store.rows("resolved"):
+        chain = [c for c in (r["data"].get("cname") or []) if isinstance(c, str)]
+        hit = next((s for c in reversed(chain) if (s := _in_cdn(c))), None)
+        if hit:
+            fronted[r["value"]] = hit
+        if r["data"].get("a"):
+            addresses[r["value"]] = set(r["data"]["a"])
+    edge = set().union(*(addresses[n] for n in fronted)) if fronted else set()
+    behind = set(fronted) | {n for n, a in addresses.items() if a & edge}
+    return fronted, behind, edge
+
+
 _PORTS = re.compile(r"\d{1,5}(?:-\d{1,5})?(?:,\s*\d{1,5}(?:-\d{1,5})?)*")
 
 
@@ -544,6 +630,14 @@ def _naabu_command(eng, spec: str | None) -> str:
     return tmpl.replace("-top-ports 1000", f"-p {spec}")
 
 
+def _say_cdn(fronted, behind, probe: str) -> str:
+    def how(name):
+        return f"{name} ({fronted[name]})" if name in fronted else f"{name} (the same address as one of them)"
+    return (f"naabu: {len(behind)} name(s) served through a CDN — their address is the CDN's, not the "
+            f"target's — are not port-scanned, and nmap is not run on them: "
+            + ", ".join(how(n) for n in sorted(behind)) + f". httpx still asks them for web pages ({probe})")
+
+
 def active(eng, log):
     subs = _subdomain_targets(eng)
     resolved = None
@@ -564,32 +658,43 @@ def active(eng, log):
     except ValueError as e:
         return str(e)        # the stage fails with the reason instead of guessing
     # naabu port scan on in-scope hosts: names that resolve (or all known names if
-    # none did) plus the addresses the engagement itself is scoped to
+    # none did) plus the addresses the engagement itself is scoped to. A name served
+    # through a CDN stays out (_CDN); an address stays in — it was named.
     hosts = sorted(set(eng.store.values("resolved") or subs) | set(_scope_addresses(eng)))
+    fronted, behind, edge = _cdn_fronted(eng)
+    scanned = [h for h in hosts if h not in behind]
     hosts_file = eng.out("_hosts.txt")
-    hosts_file.write_text("\n".join(hosts))
+    hosts_file.write_text("\n".join(scanned))
     if eng.active_ok():
-        nb = eng.out("naabu.out")
-        if spec:
-            log(f"naabu: scanning ports {spec} (scope.yaml) instead of its top 1000")
-        res, msg = _run_tool(eng, "naabu", nb_cmd,
-                             {"infile": str(hosts_file), "outfile": str(nb)})
-        if msg: log(msg)
+        if behind:
+            log(_say_cdn(fronted, behind, f"ports {spec}" if spec else "their 80 and 443"))
+        if scanned:
+            nb = eng.out("naabu.out")
+            if spec:
+                log(f"naabu: scanning ports {spec} (scope.yaml) instead of its top 1000")
+            res, msg = _run_tool(eng, "naabu", nb_cmd,
+                                 {"infile": str(hosts_file), "outfile": str(nb)})
+            if msg: log(msg)
+            else:
+                k, dr = eng.ingest("naabu", nb); log(f"naabu: +{k} open ports")
         else:
-            k, dr = eng.ingest("naabu", nb); log(f"naabu: +{k} open ports")
+            log("naabu: nothing to port-scan: every host in scope is served through a CDN")
         # nmap service detection only on hosts with open ports
-        _nmap_from_naabu(eng, log)
+        _nmap_from_naabu(eng, log, edge)
     else:
         log("naabu/nmap: skipped (stealth profile)")
-    # httpx web probe: every host:port naabu found open. Without a port list in
-    # scope.yaml the bare hosts go in as well (their 80/443). With one, naabu has
-    # looked at exactly those ports — unless the profile skips naabu, and then the
-    # named ports are where the app is expected.
-    probe = {r["value"] for r in eng.store.rows("port")}
+    # httpx web probe: every host:port naabu found open — not one on a CDN's address,
+    # which was found by an earlier run. Without a port list in scope.yaml the bare
+    # hosts go in as well (their 80/443). With one, naabu has looked at exactly those
+    # ports — except where the profile skips naabu, or where a name is served through
+    # a CDN and was left out of the scan: those are asked for on the named ports, which
+    # is where the app is expected.
+    probe = {r["value"] for r in eng.store.rows("port")
+             if (r["data"].get("ip") or r["value"].split(":")[0]) not in edge}
     if not spec:
         probe |= set(hosts)
-    elif not eng.active_ok():
-        for host in hosts:
+    else:
+        for host in sorted(set(hosts) if not eng.active_ok() else behind):
             netloc = f"[{host}]" if ":" in host else host       # IPv6 literal
             probe.update(f"{netloc}:{p}" for p in _each_port(spec))
     if not probe and not eng.runner.dry_run:
@@ -670,11 +775,17 @@ def _follow_redirects(eng, log) -> None:
         log(f"httpx: +{k} live web host(s) behind redirects")
 
 
-def _nmap_from_naabu(eng, log):
+def _nmap_from_naabu(eng, log, edge=frozenset()):
+    """nmap service detection on the hosts naabu found ports open on. An address in
+    `edge` is a CDN's (_cdn_fronted) and is left out, also when the port row is from
+    an earlier run."""
     ports = eng.store.rows("port")
-    byhost = {}
+    byhost, left = {}, 0
     for r in ports:
         h = r["data"].get("ip") or r["value"].split(":")[0]
+        if h in edge:
+            left += 1
+            continue
         byhost.setdefault(h, []).append(str(r["data"].get("port")))
     scanned = found = 0
     for host, plist in list(byhost.items())[:50]:  # bound host count
@@ -688,6 +799,8 @@ def _nmap_from_naabu(eng, log):
         scanned += 1
         if out.exists():
             found += eng.ingest("nmap", out, scope_filter=False)[0]
+    if left:
+        log(f"nmap: {left} port(s) left out: they are open on a CDN's address")
     log(f"nmap: scanned {scanned} host(s) with open ports, found {found} service(s)")
 
 
@@ -717,13 +830,19 @@ def _fetch_scripts(eng, log, urls: list[str]) -> dict[str, Path]:
     itself, with no rate limit.) A file is fetched once per engagement: delete
     `recon/js/` to fetch it afresh.
     "In scope" is decided here as well as by whoever built the list: this one
-    promised it and did not (13 Dec)."""
+    promised it and did not (13 Dec). So is the port: `https://host:80/…` is in
+    scope and is still not asked for."""
     folder = eng.dir / "recon" / "js"
     folder.mkdir(parents=True, exist_ok=True)
     distinct = set(urls)
     urls = eng.scope.in_scope(urls)
     if len(distinct) > len(urls):
         log(f"scripts: {len(distinct) - len(urls)} address(es) outside the scope are not asked for")
+    wrong = [u for u in urls if wrong_scheme(u)]
+    if wrong:
+        log(f"scripts: {len(wrong)} address(es) whose port does not match their scheme "
+            f"(https://…:80, http://…:443) are not asked for")
+        urls = [u for u in urls if u not in wrong]
     files = {u: folder / _script_name(u) for u in urls}
     todo = [u for u in urls if not files[u].exists()]
     if todo and eng.runner.dry_run:
@@ -746,9 +865,24 @@ def _fetch_scripts(eng, log, urls: list[str]) -> dict[str, Path]:
                 continue
             except (OSError, http.client.HTTPException) as e:
                 failed += 1
+                if isinstance(e, urllib.error.URLError) and isinstance(e.reason, ssl.SSLError):
+                    # the port answers — not in the scheme the address was written with
+                    log(f"  [yellow]scripts: {_plain(u)} is not answered over {urlparse(u).scheme}[/yellow]")
+                    continue
                 misses += 1
-                if misses >= 3:               # nothing answers any more: stop asking
-                    raise TargetDown(urlparse(u).netloc)
+                if misses >= 3:
+                    # three in a row could not be fetched. Is it the host, or these
+                    # addresses? The host is asked itself, as before every tool that
+                    # sends traffic. On 13 Dec three archived addresses with the wrong
+                    # port for their scheme ended a crawl as "no longer accepts
+                    # connections": an address that cannot be fetched is not that.
+                    down = _target_down(eng, u)
+                    if down:
+                        raise TargetDown(down)
+                    log(f"  [yellow]scripts: {misses} address(es) in a row could not be fetched, but "
+                        f"{_plain(urlparse(u).netloc)} still accepts connections: going on[/yellow]")
+                    misses = 0
+                    continue
                 log(f"  [yellow]scripts: {_plain(u)} could not be fetched ({_plain(e)})[/yellow]")
                 continue
             misses = 0
@@ -759,25 +893,218 @@ def _fetch_scripts(eng, log, urls: list[str]) -> dict[str, Path]:
     return have
 
 
+# ---------------- what the crawler is started from ----------------
+# Known endpoints the crawler is started from, per live host, once each has been asked
+# for once (_pages). Each is a page load in a browser, and about 20 s on a page whose
+# actions fail: on 16 Dec, 90 of them ran the crawl to its 1,800 s ceiling.
+_CRAWL_SEEDS_MAX = 40
+_PAGE_BYTES = 1 << 20             # enough of a page to tell it from another
+_PAGE_TYPES = {"text/html", "application/xhtml+xml"}     # what a browser has a page to crawl in
+
+
+def _page_mark(eng, url: str) -> tuple[str, str, bool]:
+    """What `url` answered, as one comparable value — the digest of its first megabyte —
+    what it was served as, and whether it is a directory listing. One GET, at the
+    engagement's rate."""
+    time.sleep(1 / eng.rate)
+    body, _, served = web.fetch(eng, url, limit=_PAGE_BYTES, timeout=15)
+    return (hashlib.sha256(body).hexdigest(), served,
+            served in _PAGE_TYPES and _is_listing(body.decode("utf-8", errors="replace")))
+
+
+def _cap_per_host(urls: list[str]) -> tuple[list[str], int]:
+    """The first _CRAWL_SEEDS_MAX per live host, and how many were over it."""
+    kept, per_host, over = [], collections.Counter(), 0
+    for u in sorted(urls):
+        origin = f"{urlparse(u).scheme}://{urlparse(u).netloc}"
+        if per_host[origin] < _CRAWL_SEEDS_MAX:
+            per_host[origin] += 1
+            kept.append(u)
+        else:
+            over += 1
+    return kept, over
+
+
+def _pages(eng, log, seeds: list[str]) -> list[str]:
+    """The known endpoints that are pages, for the crawler to start from. Each is asked
+    for once. A page is served as HTML; a JSON API or a text file is not a page, and a
+    browser finds nothing to crawl in it. Nor is a directory listing: the crawler only
+    clicks the files in it, each a wait to its timeout (on Juice Shop, 186 s for polling
+    addresses), and the discover stage reads a listing without touching its files.
+    And a page that answers what its host's front page answers is not a page of its own:
+    a single-page app answers every path with its index, and shows its home page for it.
+    On 16 Dec, on Juice Shop, 90 known endpoints were given to the crawler as they
+    stood — the app's routes spelled as paths, its API, files off a listing: to its
+    1,800 s ceiling, and beyond what the front page alone gives in 5 s they led to 152
+    polling addresses, the same eight script files per page, and two names off a listing.
+    One that answers what another of them answers gives the same, and one that is no
+    longer served is not there.
+    Nothing is told apart on a host whose front page is not served: this request cannot
+    see what the browser would. At most _CRAWL_SEEDS_MAX are given per live host."""
+    if not seeds:
+        return []
+    if eng.runner.dry_run:
+        kept, over = _cap_per_host(seeds)
+        log(f"crawl: (dry-run) {len(kept)} known endpoint(s) would be asked for once each, to tell "
+            f"pages from the front page in disguise, and given to the crawler"
+            + (f"; {over} are over {_CRAWL_SEEDS_MAX} per host and are not" if over else ""))
+        return kept
+    front, why, seen = {}, {}, {}     # live host → what its front page answers (None: not told
+    pages, untold = [], []            # apart) and why not; what a page answered → the first of it
+    same = alike = gone = plain = listings = 0
+    started = time.monotonic()
+    for u in sorted(seeds):
+        p = urlparse(u)
+        origin = f"{p.scheme}://{p.netloc}"
+        if origin not in front:
+            try:
+                down = _target_down(eng, origin)        # one connection, as before anything that sends
+                if down:
+                    raise TargetDown(down)
+                front[origin], why[origin] = _page_mark(eng, origin)[0], None
+            except urllib.error.HTTPError as e:
+                front[origin], why[origin] = None, f"answers {e.code}"
+            except (OSError, http.client.HTTPException, web.OutOfScope):
+                front[origin], why[origin] = None, "is not answered"
+        try:
+            mark, served, listing = _page_mark(eng, u)
+        except (urllib.error.HTTPError, web.OutOfScope):
+            gone += 1                # not there, not for this client, or not in the scope
+        except (OSError, http.client.HTTPException):
+            down = _target_down(eng, u)
+            if down:
+                raise TargetDown(down)
+            gone += 1
+        else:
+            if served not in _PAGE_TYPES:
+                plain += 1            # JSON, text, a file: nothing for a browser to crawl
+            elif listing:
+                listings += 1         # the discover stage reads a listing without clicking its files
+            elif front[origin] is None:
+                untold.append(u)
+            elif mark == front[origin]:
+                same += 1
+            elif mark in seen:
+                alike += 1
+            else:
+                seen[mark] = u
+                pages.append(u)
+    kept, over = _cap_per_host(pages + untold)
+    said = [f"crawl: {len(seeds)} known endpoint(s) asked for once ({time.monotonic() - started:.1f}s): "]
+    said.append(", ".join(part for n, part in (
+        (same, f"{same} answer what the front page answers and are not pages of their own"),
+        (alike, f"{alike} answer what another of them answers"),
+        (gone, f"{gone} not served any more"),
+        (plain, f"{plain} answer something that is not a page (JSON, text, a file)"),
+        (listings, f"{listings} {'is a directory listing' if listings == 1 else 'are directory listings'}, "
+                   f"which the discover stage reads without clicking their files"),
+        (len(pages), f"{len(pages)} page(s) of their own")) if n) or f"{len(seeds)} page(s) of their own")
+    for origin in sorted(o for o in front if front[o] is None and any(u.startswith(o + "/") for u in untold))[:3]:
+        said.append(f"; {urlparse(origin).netloc}'s front page {why[origin]}, so its "
+                    f"{sum(1 for u in untold if u.startswith(origin + '/'))} are given untold apart")
+    said.append(f" → {len(kept)} given to the crawler as starting pages")
+    if over:
+        said.append(f", {over} more than {_CRAWL_SEEDS_MAX} per host are not")
+    log("".join(said))
+    return kept
+
+
+def _no_crawl(eng) -> str | None:
+    """What says why the crawler is not started in this run, or None when it is: the
+    profile sends traffic, the run was not narrowed away from it, tools.yaml does not
+    disable it, and it is installed. ("" when --tool left it out: that is said once at
+    the top.) Nothing is asked of the target for a crawl that will not happen."""
+    if not eng.active_ok():
+        return "katana: skipped (stealth profile)"
+    if not _wanted(eng, "katana"):
+        return ""
+    if eng.tools["katana"].get("disabled"):
+        return f"katana: skipped ({eng.tools['katana']['disabled']})"
+    if not eng.runner.have(eng.tools["katana"]["bin"]):
+        return f"skip katana: {eng.tools['katana']['bin']} not found"
+    return None
+
+
+# How long the crawler is given for one page (profiles.yaml: katana_time). For all of
+# them together it has the tool's ceiling, as any tool has.
+_CRAWL_PAGE_SECONDS = 60
+
+
+def _crawl_page(eng, tmpl, page: str, infile: Path, out: Path, budget: int) -> dict:
+    """One run of the crawler from `page` alone, under `budget` seconds. As _run_tool,
+    for a step whose time running out is by design: a run that used its time is not a
+    failure. A run that failed in any other way is reported like any tool's."""
+    down = _target_down(eng, page)
+    if down:
+        raise TargetDown(down)
+    _LOG(f"▶ katana [{_plain(page)}] ({budget}s) …")
+    res = eng.runner.run("katana", tmpl, eng.subs({"infile": str(infile), "outfile": str(out)}),
+                         timeout=budget)
+    secs = res.get("secs")
+    if res.get("error") == "timeout":
+        _LOG(f"  [yellow]katana {_plain(page)}: used its {budget}s; what it found by then is kept[/yellow]")
+    elif res.get("error"):
+        _warn("katana", f"{_plain(page)}: {res['error']} after {secs}s")
+    elif res.get("rc", 0) != 0:
+        failed = _failures(res.get("stderr_tail") or "")
+        detail = _tail(chr(10).join(failed)) or _tail(res.get("stdout_tail") or "") or "no error output"
+        _warn("katana", f"exit code {res['rc']} on {_plain(page)} after {secs}s → {detail}")
+    else:
+        _LOG(f"  [green]✓[/green] katana [{_plain(page)}] ({secs}s)")
+    return res
+
+
+def _crawl(eng, log, live: list[str], pages: list[str]):
+    """The crawler, started once per page — each live host's front page first, then the
+    known pages — each under `katana_time` seconds, all of them under the tool's
+    ceiling. One run for every page together is what ran to the 1,800 s ceiling: from
+    the front page alone the crawler was done in 6 s; with a second page the two click
+    phases ran on for minutes — on Juice Shop, 186 s for polling addresses (16 Dec) —
+    and on its own that page took as long. A page that uses its time keeps what it
+    found, and that is said: it is the design, not a tool problem. Pages that do not
+    fit under the ceiling are named, and are not crawled in this run."""
+    tmpl = _cmd(eng, "katana").replace("-d 4", f"-d {eng.profile.get('katana_depth', 4)}")
+    each = int(eng.profile.get("katana_time", _CRAWL_PAGE_SECONDS))
+    total = int(eng.profile.get("caps", {}).get("katana", 1800))
+    queue = list(live) + list(pages)
+    if eng.runner.dry_run:
+        infile = eng.out("_crawl_001.txt")
+        infile.write_text(queue[0] + "\n")
+        _run_tool(eng, "katana", tmpl, {"infile": str(infile), "outfile": str(eng.out("katana_001.out"))})
+        log(f"crawl: (dry-run) the crawler is started once per page: {len(queue)} page(s), {each} s each")
+        return
+    found = dropped = spent = used = crawled = 0
+    for n, page in enumerate(queue, start=1):
+        if total - spent < 5:
+            log(f"crawl: {len(queue) - n + 1} page(s) are not crawled in this run: the crawler's ceiling "
+                f"of {total} s is used")
+            break
+        budget = max(5, min(each, total - spent))
+        infile, out = eng.out(f"_crawl_{n:03d}.txt"), eng.out(f"katana_{n:03d}.out")
+        infile.write_text(page + "\n")
+        res = _crawl_page(eng, tmpl, page, infile, out, budget)
+        spent += res.get("secs") or 0
+        used += res.get("error") == "timeout"
+        crawled += 1
+        k, dr = eng.ingest("katana", out)
+        found += k
+        dropped += dr
+    log(f"katana: +{found} urls from {crawled} page(s) ({dropped} dropped)"
+        + (f"; {used} used the time it was given and kept what was found by then" if used else ""))
+
+
 def crawl(eng, log):
     live = _live(eng, log)
     if not live:
         log("crawl: no live hosts (run active first)")
         return "no live hosts to crawl (run the active stage first)"
     seeds = crawl_seeds(eng, live)
-    live_file = eng.out("_live.txt")
-    live_file.write_text("\n".join(live + seeds))
-    if eng.active_ok():
-        kt = eng.out("katana.out")
-        tmpl = _cmd(eng, "katana").replace("-d 4", f"-d {eng.profile.get('katana_depth',4)}")
-        res, msg = _run_tool(eng, "katana", tmpl, {"infile": str(live_file), "outfile": str(kt)})
-        if msg: log(msg)
-        else:
-            k, dr = eng.ingest("katana", kt)
-            log(f"katana: +{k} urls from {len(live)} live host(s) + {len(seeds)} known endpoint(s) "
-                f"({dr} dropped)")
-    else:
-        log("katana: skipped (stealth)")
+    silent = _no_crawl(eng)
+    if silent is None:
+        seeds = _pages(eng, log, seeds)
+        _crawl(eng, log, live, seeds)
+    elif silent:
+        log(silent)
     # JavaScript analysis over the script files collected, one per distinct path
     # (archives hold dozens of cache-buster variants of the same file). The files
     # are fetched once and every pass reads its local copy (_fetch_scripts);
@@ -793,6 +1120,10 @@ def crawl(eng, log):
     allowed = eng.scope.in_scope(urls)
     if len(allowed) < len(set(urls)):
         log(f"js analysis: {len(set(urls)) - len(allowed)} address(es) outside the scope are left out")
+    wrong = [u for u in allowed if wrong_scheme(u)]
+    if wrong:
+        log(f"js analysis: {len(wrong)} address(es) whose port does not match their scheme are left out")
+        allowed = [u for u in allowed if u not in wrong]
     scripts = sorted({u.split("?")[0] for u in allowed if u.split("?")[0].endswith(".js")})
     if not scripts:
         log("js analysis: no .js urls found yet")
@@ -957,6 +1288,89 @@ def _listings(eng, log):
 
 
 # ---------------- discover ----------------
+def _served(status) -> bool | None:
+    """Whether a status means the page was served (2xx, 3xx); None without a status."""
+    return None if not isinstance(status, int) else 200 <= status < 400
+
+
+def _refused(eng, tool: str, host: str, httpx_status) -> str | None:
+    """Why the fuzzer is not run on this host, or None.
+    First, one request to the front page with the fuzzer's own client (tools.yaml:
+    refusal_check). On 13 Dec a CDN refused ffuf on sight — 403 on every path — and
+    ffuf's own calibration filtered the lot: "+0 paths found", after 279–324 s, on
+    four of five hosts, where httpx had 200 on each. A fuzzer that is answered on
+    the front page as httpx was not, is a fuzzer being refused: every path would read
+    the same, and the run is not made. Only a recorded answer counts: without one the
+    real run is made and reports for itself."""
+    check = eng.tools[tool].get("refusal_check")
+    if not check or eng.runner.dry_run:
+        return None
+    from .parsers import fuzzer_front_status
+    probe = eng.out(f"_{tool}_front.txt")
+    probe.write_text("\n" if tool == "ffuf" else f"arsenal-front-page-{os.getpid()}\n")
+    out = eng.out(f"{tool}_front.json")
+    out.unlink(missing_ok=True)      # feroxbuster appends to a file that is there: an earlier answer is not this one
+    res, msg = _run_tool(eng, tool, check,
+                         {"target": host, "probe": str(probe), "outfile": str(out)},
+                         timeout=120, step="front page")
+    if msg:
+        return msg                                   # skipped: not installed, disabled, not selected
+    status = fuzzer_front_status(tool, out)
+    if status is None or _served(status) or _served(httpx_status) is False:
+        return None
+    return (f"{tool}: not run on {host}: the target answers its request for the front page with "
+            f"{status}, where httpx was answered {httpx_status}. Every path would read the same, "
+            f"and {tool}'s own calibration would report it as 0 paths found")
+
+
+def _discover_host(eng, host, httpx_status, parameterised, log, ran, cancel):
+    """The tools of the discover stage for one live host. Runs in a scheduler
+    task; `cancel` is set when another host's task ends the stage (target down)."""
+    safe = host.replace("://", "_").replace("/", "_").replace(":", "_")
+    # content discovery: ffuf + feroxbuster (overlap on purpose, so both always run)
+    for tool in ("ffuf", "feroxbuster"):
+        if cancel.is_set():
+            return
+        refused = _refused(eng, tool, host, httpx_status.get(host))
+        if refused:
+            log(refused)
+            continue
+        out = eng.out(f"{tool}_{safe}.json")
+        tmpl = _cmd(eng, tool)
+        if tool == "feroxbuster":     # recursion depth is a profile setting
+            tmpl = tmpl.replace("--depth 4", f"--depth {eng.profile.get('fuzz_depth', 4)}")
+        res, msg = _run_tool(eng, tool, tmpl,
+                             {"target": host, "outfile": str(out)}, timeout=1200)
+        if not ran(msg): continue
+        k, dr = eng.ingest(tool, out)
+        log(f"{tool}: +{k} paths found on {host} ({dr} out-of-scope dropped)")
+    # params: the front page, then the parameterised endpoints known for this host.
+    # On both real targets the front page alone gave nothing — a 500 on one; on a
+    # single-page app the index takes no parameters by construction — while arjun
+    # finds the parameter on the SPA's API (/rest/products/search → q).
+    found = asked = 0
+    targets = [host] + [u for u in parameterised if u.startswith(f"{host}/")][:25]  # bound
+    for i, target in enumerate(targets):
+        if cancel.is_set():
+            return
+        out = eng.out(f"arjun_{safe}.json" if not i else f"arjun_{safe}_{i}.json")
+        res, msg = _run_tool(eng, "arjun", _cmd(eng, "arjun"),
+                             {"target": target, "outfile": str(out)}, 900)
+        if not ran(msg):
+            break       # skipped for one target is skipped for all; a file on disk is from an earlier run
+        asked += 1
+        found += eng.ingest("arjun", out, scope_filter=False)[0]
+    if asked:
+        log(f"arjun: {found} parameter(s) on {asked} URL(s)")
+    if cancel.is_set():
+        return
+    # waf
+    res, msg = _run_tool(eng, "wafw00f", _cmd(eng, "wafw00f"),
+                         {"target": host, "outfile": str(eng.out(f"waf_{safe}.json"))}, 300)
+    if ran(msg):
+        eng.ingest("wafw00f", eng.out(f"waf_{safe}.json"), scope_filter=False)
+
+
 def discover(eng, log):
     live = _live(eng, log)
     if not live:
@@ -965,64 +1379,55 @@ def discover(eng, log):
     if not eng.active_ok():
         log("discover: skipped entirely (stealth profile)"); return
     from .candidates import candidates
-    tech_by_host = {r["value"]: [t.lower() for t in (r["data"].get("tech") or [])]
-                    for r in eng.store.rows("live")}
+    httpx_status = {r["value"]: r["data"].get("status") for r in eng.store.rows("live")}
     parameterised = candidates(eng).get("params", [])
     said = set()
+    said_lock = threading.Lock()
 
     def ran(msg) -> bool:
         """False when the tool was skipped, saying why once per run: the reason is
         the same for every host (not installed, disabled, or left out by --tool)."""
-        if msg and msg not in said:
+        if not msg:
+            return True
+        with said_lock:
+            if msg in said:
+                return False
             said.add(msg)
-            log(msg)
-        return not msg
+        log(msg)
+        return True
 
-    for host in live[:30]:  # bound
+    hosts = live[:30]
+    requested = getattr(eng, "workers", None)
+    if requested is None:
+        requested = eng.profile.get("workers", 1)
+    try:
+        workers = max(1, int(requested))
+    except (TypeError, ValueError):
+        workers = 1
+    # One task per host, no more workers than the ceiling allows whole requests a
+    # second, and each worker gets its own share — the ceiling is shared, not
+    # multiplied by the number of workers.
+    workers = min(workers, len(hosts), max(1, int(eng.rate))) or 1
+    lease = max(1, int(eng.rate) // workers)
+    cancel = threading.Event()
+    if workers > 1:
+        log(f"discover: {len(hosts)} host(s), {workers} worker(s), {lease}/s each")
+    tasks = []
+    for i, host in enumerate(hosts):
         safe = host.replace("://", "_").replace("/", "_").replace(":", "_")
-        # content discovery: ffuf + feroxbuster (overlap on purpose, so both always run)
-        for tool in ("ffuf", "feroxbuster"):
-            out = eng.out(f"{tool}_{safe}.json")
-            tmpl = _cmd(eng, tool)
-            if tool == "feroxbuster":     # recursion depth is a profile setting
-                tmpl = tmpl.replace("--depth 4", f"--depth {eng.profile.get('fuzz_depth', 4)}")
-            res, msg = _run_tool(eng, tool, tmpl,
-                                 {"target": host, "outfile": str(out)}, timeout=1200)
-            if not ran(msg): continue
-            k, dr = eng.ingest(tool, out)
-            log(f"{tool}: +{k} paths found on {host} ({dr} out-of-scope dropped)")
-        # params: the front page, then the parameterised endpoints known for this host.
-        # On both real targets the front page alone gave nothing — a 500 on one; on a
-        # single-page app the index takes no parameters by construction — while arjun
-        # finds the parameter on the SPA's API (/rest/products/search → q).
-        found = asked = 0
-        targets = [host] + [u for u in parameterised if u.startswith(f"{host}/")][:25]  # bound
-        for i, target in enumerate(targets):
-            out = eng.out(f"arjun_{safe}.json" if not i else f"arjun_{safe}_{i}.json")
-            res, msg = _run_tool(eng, "arjun", _cmd(eng, "arjun"),
-                                 {"target": target, "outfile": str(out)}, 900)
-            if not ran(msg):
-                break       # skipped for one target is skipped for all; a file on disk is from an earlier run
-            asked += 1
-            found += eng.ingest("arjun", out, scope_filter=False)[0]
-        if asked:
-            log(f"arjun: {found} parameter(s) on {asked} URL(s)")
-        # waf
-        res, msg = _run_tool(eng, "wafw00f", _cmd(eng, "wafw00f"),
-                             {"target": host, "outfile": str(eng.out(f"waf_{safe}.json"))}, 300)
-        if ran(msg):
-            eng.ingest("wafw00f", eng.out(f"waf_{safe}.json"), scope_filter=False)
-        # tech-routed tools
-        tech = tech_by_host.get(host, [])
-        if any("wordpress" in t for t in tech):
-            res, msg = _run_tool(eng, "wpscan", _cmd(eng, "wpscan"),
-                                 {"target": host, "outfile": str(eng.out(f"wpscan_{safe}.json"))}, 900)
-            if ran(msg):
-                log(f"wpscan: ran on {host} (WordPress detected)")
-        if any("graphql" in t for t in tech) or host.rstrip("/").endswith("graphql"):
-            res, msg = _run_tool(eng, "graphw00f", _cmd(eng, "graphw00f"),
-                                 {"target": host, "outfile": str(eng.out(f"gql_{safe}.json"))}, 300)
-            ran(msg)
+
+        def work(h=host, run_cancel=cancel, rate=lease):
+            eng.set_thread_rate(rate)
+            try:
+                _discover_host(eng, h, httpx_status, parameterised, log, ran, run_cancel)
+            finally:
+                eng.reset_thread_rate()
+
+        tasks.append(Task(f"discover:{i:02d}:{safe}", work, host=host,
+                          kind="discover_host", target=host))
+    Scheduler(workers=workers,
+              store=None if eng.runner.dry_run else eng.store,
+              stage="discover", cancel=cancel).run(tasks)
     # TLS audit over all live hosts in one tlsx pass
     live_file = eng.out("_live.txt")
     live_file.write_text("\n".join(live))
@@ -1053,6 +1458,9 @@ def scan(eng, log):
         nargs = nuclei_args(eng)
     except ValueError as e:
         return str(e)        # the stage fails with the reason instead of running a half set
+    own = nuclei_own_exclusions(eng)
+    if own:
+        log(f"nuclei: not run on this engagement, by scope.yaml: {', '.join(own)}")
     _say_leaving(eng, log)
     nz = eng.out("nuclei.out")
     res, msg = _run_tool(eng, "nuclei", _cmd(eng, "nuclei"),
@@ -1181,23 +1589,49 @@ def _nuclei_templates_root() -> Path | None:
     return next((r for r in roots + list(_NUCLEI_ROOTS) if r.is_dir()), None)
 
 
+def nuclei_own_exclusions(eng) -> list[str]:
+    """What the engagement takes out by itself (scope.yaml: nuclei.exclude), as names
+    of template folders or files: what no profile may run on this target — the
+    default-login templates on one where no login is to be tried.
+    Until 16 Dec that took a copy of the templates and two environment variables, and
+    without both of them the scan ran them."""
+    own = eng.scope_cfg.get("nuclei") or {}
+    if not isinstance(own, dict):
+        raise ValueError("scope.yaml `nuclei` must look like `nuclei: {exclude: [http/default-logins]}`; "
+                         f"got {own!r}")
+    wanted = own.get("exclude") or []
+    if not isinstance(wanted, (list, tuple, str)):
+        raise ValueError("scope.yaml `nuclei.exclude` must be a list of template folders or files; "
+                         f"got {wanted!r}")
+    return [str(t).strip().strip("/") for t in ([wanted] if isinstance(wanted, str) else wanted)]
+
+
 def nuclei_selection(eng) -> tuple[list[str], list[str]]:
-    """The template folders the profile gives nuclei and the ones it takes out
-    (profiles.yaml: nuclei.templates / nuclei.exclude), validated: they become part
-    of a command line, and a folder that does not exist would leave nothing to run."""
+    """The template folders the profile gives nuclei and the ones taken out — the
+    profile's (profiles.yaml: nuclei.templates / nuclei.exclude) and the engagement's
+    (scope.yaml: nuclei.exclude) — validated: they become part of a command line, and a
+    folder that does not exist would leave nothing to run.
+    The engagement's are checked because nuclei does not check them: an exclusion that
+    matches nothing is ignored (16 Dec, in listing mode: a folder that is not there, and
+    5,973 of 5,973 templates still listed), so a misspelt one would have run what it
+    was written to stop."""
     cfg = eng.profile.get("nuclei") or {}
     templates = [str(t).strip().strip("/") for t in (cfg.get("templates") or [])]
-    exclude = [str(t).strip().strip("/") for t in (cfg.get("exclude") or [])]
+    profile_exclude = [str(t).strip().strip("/") for t in (cfg.get("exclude") or [])]
+    own_exclude = nuclei_own_exclusions(eng)
+    exclude = list(dict.fromkeys(profile_exclude + own_exclude))
     root = _nuclei_templates_root()
-    for name in templates + exclude:
-        # a folder (or file) under the templates directory, and nothing that walks out of it
-        if (not _NUCLEI_NAME.fullmatch(name)
-                or any(seg in ("", ".", "..") for seg in name.split("/"))):
-            raise ValueError(f"profiles.yaml `nuclei`: {name!r} is not a template folder or file "
-                             "(letters, digits, / . _ -)")
-        if root and not (root / name).exists():
-            raise ValueError(f"profiles.yaml `nuclei`: {name!r} is not under {root} "
-                             "(run `nuclei -ut` to fetch the templates)")
+    for where, names in (("profiles.yaml `nuclei`", templates + profile_exclude),
+                         ("scope.yaml `nuclei.exclude`", own_exclude)):
+        for name in names:
+            # a folder (or file) under the templates directory, and nothing that walks out of it
+            if (not _NUCLEI_NAME.fullmatch(name)
+                    or any(seg in ("", ".", "..") for seg in name.split("/"))):
+                raise ValueError(f"{where}: {name!r} is not a template folder or file "
+                                 "(letters, digits, / . _ -)")
+            if root and not (root / name).exists():
+                raise ValueError(f"{where}: {name!r} is not under {root} "
+                                 "(run `nuclei -ut` to fetch the templates)")
     return templates, exclude
 
 
@@ -1216,10 +1650,10 @@ def nuclei_args(eng) -> str:
 
 
 def nuclei_set_label(eng) -> str:
-    """What the profile runs, for the log: "http/exposures + http/technologies"."""
+    """What the scan runs, for the log: "http/exposures + http/technologies"."""
     templates, exclude = nuclei_selection(eng)
     if not templates:
-        return "automatic mode"
+        return "automatic mode" + (f", minus {', '.join(exclude)}" if exclude else "")
     return " + ".join(templates) + (f", minus {', '.join(exclude)}" if exclude else "")
 
 
@@ -1368,7 +1802,11 @@ def _wanted(eng, step: str) -> bool:
     return getattr(eng, "selected", None) is None or step in eng.selected
 
 
-RUNNERS = {"passive": passive, "active": active, "crawl": crawl,
+def _surface(eng, log):
+    return surface.run(eng, log, _warn, lambda name: _wanted(eng, name))
+
+
+RUNNERS = {"passive": passive, "surface": _surface, "active": active, "crawl": crawl,
            "discover": discover, "scan": scan}
 
 
@@ -1390,7 +1828,13 @@ def _is_the_whole_stage(eng, stage: str, selected) -> bool:
     going to run, so it does not keep the stage open."""
     if selected is None:
         return True
-    return not set(getattr(eng, "_narrowed", [])) & set(STAGE_TOOLS[stage])
+    stage_tools = set(STAGE_TOOLS[stage])
+    if set(getattr(eng, "_narrowed", [])) & stage_tools:
+        return False
+    # Built-in steps are not in tools.yaml, so --tool narrows them through
+    # eng.selected only. Without this, running one of surface's steps would mark
+    # the whole stage done and a full run would skip the rest.
+    return not (stage_tools & BUILT_IN) - set(selected)
 
 
 def run_stage(eng, stage: str, log, force: bool = False) -> bool:

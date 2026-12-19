@@ -1,5 +1,6 @@
 """Per-engagement context tying together config, scope, store and runner."""
 from __future__ import annotations
+import threading
 from pathlib import Path
 from . import config
 from .scope import Scope
@@ -32,6 +33,10 @@ class Engagement:
             if set(row["tools"]) & set(self._IP_DERIVED_TOOLS):
                 self.scope.register_ip(row["value"])
         self.runner = Runner(self.dir, dry_run=dry_run)
+        # A stage that runs several hosts at once gives each worker a share of the
+        # engagement's rate ceiling. The override is per thread, so the tools one
+        # task starts use only its share.
+        self._rate_local = threading.local()
         for sub in ("recon", "scans", "evidence", "loot"):
             (self.dir / sub).mkdir(parents=True, exist_ok=True)
 
@@ -54,7 +59,16 @@ class Engagement:
     def rate(self) -> int:
         """Requests per second anything in this engagement may send: the profile's
         rate, under the ceiling of scope.yaml `rate_limit`."""
+        override = getattr(self._rate_local, "rate", None)
+        if override is not None:
+            return int(override)
         return max(1, min(int(self.profile["rate"]), int(self.scope_cfg.get("rate_limit", 10_000))))
+
+    def set_thread_rate(self, rate: int):
+        self._rate_local.rate = max(1, int(rate))
+
+    def reset_thread_rate(self):
+        self._rate_local.rate = None
 
     def subs(self, extra: dict | None = None) -> dict:
         base = {

@@ -34,6 +34,18 @@ def _parse(fn, text: str):
         Path(name).unlink()
 
 
+def _front(tool, text: str):
+    """The front page's status that a fuzzer's one-request run (tools.yaml:
+    refusal_check) recorded in `text`."""
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as fh:
+        fh.write(text)
+        name = fh.name
+    try:
+        return parsers.fuzzer_front_status(tool, Path(name))
+    finally:
+        Path(name).unlink()
+
+
 class TestArjun(unittest.TestCase):
     """arjun 2.2.7, `arjun -oJ file`: {url: {headers, method, params}} (arjun/core/__main__.py)."""
 
@@ -586,6 +598,29 @@ class TestContentDiscovery(unittest.TestCase):
         # a killed run leaves whole lines plus a broken one behind; the whole lines are read
         rows = _parse(parsers.feroxbuster, self._ferox(*self.HITS)[:-40])
         self.assertEqual(sorted({v for _, v, _ in rows}), sorted(self.EXPECTED))
+
+    def test_the_front_pages_status_from_each_fuzzers_one_request(self):
+        # the refusal check before the real run (tools.yaml: refusal_check). Shapes from
+        # real output of ffuf 2.1.0-dev and feroxbuster 2.14.0 on a throwaway server
+        # that answered 403 to each
+        ffuf = json.dumps({"command": "FFUF -u http://127.0.0.1:18101/FUZZ", "results": [
+            {"input": {"FUZZ": ""}, "url": "http://127.0.0.1:18101/", "status": 403, "length": 7,
+             "words": 1, "lines": 1}]})
+        self.assertEqual(_front("ffuf", ffuf), 403)
+        self.assertEqual(_front("ffuf", ffuf.replace('"status": 403', '"status": 200')), 200)
+        self.assertIsNone(_front("ffuf", '{"results": []}'))                  # nothing answered: nothing claimed
+        ferox = ('{"type":"configuration","url":"http://127.0.0.1:18103"}\n'
+                 '{"type":"response","url":"http://127.0.0.1:18103/","path":"/","status":403,'
+                 '"content_length":27,"word_count":1,"line_count":1,"wildcard":false}\n'
+                 '{"type":"response","url":"http://127.0.0.1:18103/robots.txt","path":"/robots.txt",'
+                 '"status":403,"content_length":27,"wildcard":false}\n'
+                 '{"type":"statistics","requests":5,"expected_404":[]}\n')
+        self.assertEqual(_front("feroxbuster", ferox), 403)
+        self.assertEqual(_front("feroxbuster", ferox.replace('18103/","path":"/","status":403',
+                                                             '18103/","path":"/","status":200')), 200)
+        # filtered by feroxbuster itself, there is nothing to read: and nothing is claimed
+        self.assertIsNone(_front("feroxbuster", '{"type":"configuration"}\n{"type":"statistics"}\n'))
+        self.assertIsNone(parsers.fuzzer_front_status("feroxbuster", Path("/nonexistent/front.json")))
 
 
 class TestDalfox(unittest.TestCase):

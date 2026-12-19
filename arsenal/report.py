@@ -102,7 +102,7 @@ def build_markdown(eng) -> str:
     L += ["## Asset counts", ""]
     for kind in ("subdomain", "resolved", "ip", "cidr", "port", "live", "redirect", "service", "url", "endpoint",
                  "param", "tech", "waf", "secret", "vuln", "info", "xss", "takeover", "listing",
-                 "email"):
+                 "email", "dork", "code"):
         if kind in c:
             L.append(f"- **{kind}**: {c[kind]}")
     # redirects: where an address sends the browser, and whether arsenal went there
@@ -126,6 +126,54 @@ def build_markdown(eng) -> str:
             tech = ", ".join(d.get("tech") or [])[:40]
             L.append(f"| {r['value']} | {d.get('status','')} | "
                      f"{(d.get('title') or '')[:40]} | {tech} | {', '.join(r['tools'])} |")
+    # external intelligence from the surface stage: third-party answers, kept as
+    # leads. The scope still decides what may be stored or scanned.
+    ext_hosts = [r for r in eng.store.rows("subdomain")
+                 if {"shodan", "censys"} & set(r.get("tools") or [])]
+    ext_services = [r for r in eng.store.rows("service")
+                    if {"shodan", "censys"} & set(r.get("tools") or [])]
+    ext_dorks = eng.store.rows("dork")
+    ext_urls = [r for r in eng.store.rows("url")
+                if "dorks" in set(r.get("tools") or [])]
+    ext_code = eng.store.rows("code")
+    if ext_hosts or ext_services or ext_dorks or ext_urls or ext_code:
+        L += ["", "## External intelligence (Shodan, Censys, dorks, GitHub code)", "",
+              "Third-party answers. They are leads, not proof; an address the scope does "
+              "not cover is not stored and nothing here is scanned automatically.", ""]
+        if ext_hosts:
+            names = sorted({r["value"] for r in ext_hosts})
+            L.append(f"- **hostnames** ({len(names)}): "
+                     + ", ".join(f"`{_cell(n)}`" for n in names[:80])
+                     + (f" … {len(names) - 80} more" if len(names) > 80 else ""))
+        if ext_services:
+            L += ["", "| Service | Source | Product | Version |", "| --- | --- | --- | --- |"]
+            for r in sorted(ext_services, key=lambda r: r["value"])[:100]:
+                d = r.get("data") or {}
+                sources = ", ".join(sorted({"shodan", "censys"} & set(r.get("tools") or [])))
+                L.append(f"| `{r['value']}` | {sources} | "
+                         f"{_cell(d.get('product') or d.get('service'))} | {_cell(d.get('version'))} |")
+            if len(ext_services) > 100:
+                L.append(f"| … {len(ext_services) - 100} more in assets.db | | | |")
+        if ext_dorks:
+            queries = sorted({r["value"] for r in ext_dorks})
+            L += ["", "**Dork queries** (also written to `recon/dorks.txt`):", ""]
+            for q in queries[:50]:
+                L.append(f"- `{_cell(q)}`")
+            if len(queries) > 50:
+                L.append(f"- … {len(queries) - 50} more in `recon/dorks.txt`")
+        if ext_urls:
+            L += ["", f"**Search results inside the scope** ({len(ext_urls)}):", ""]
+            for r in sorted(ext_urls, key=lambda r: r["value"])[:50]:
+                L.append(f"- `{r['value']}`")
+            if len(ext_urls) > 50:
+                L.append(f"- … {len(ext_urls) - 50} more in assets.db")
+        if ext_code:
+            L += ["", "**GitHub code search hits** (metadata only; no secret value is stored):", ""]
+            for r in sorted(ext_code, key=lambda r: r["value"])[:100]:
+                d = r.get("data") or {}
+                L.append(f"- `{r['value']}`" + (f" — {d.get('url')}" if d.get("url") else ""))
+            if len(ext_code) > 100:
+                L.append(f"- … {len(ext_code) - 100} more in assets.db")
     # technologies named by nuclei: recon, not findings — what to look up CVEs for
     tech = eng.store.rows("tech")
     if tech:

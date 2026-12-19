@@ -611,6 +611,24 @@ def feroxbuster(path: Path):
                                 "words": obj.get("word_count"), "lines": obj.get("line_count")})
 
 
+def fuzzer_front_status(tool: str, path: Path):
+    """The status a fuzzer's own client was answered on the front page, from the
+    one-request run of its refusal_check (tools.yaml; pipeline._refused); None when
+    its output says nothing of it. Shapes from real output of ffuf 2.1.0-dev and
+    feroxbuster 2.14.0 on a throwaway server."""
+    if tool == "ffuf":
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8", errors="ignore") or "{}")
+        except (OSError, json.JSONDecodeError):
+            return None
+        results = (data.get("results") if isinstance(data, dict) else None) or []
+        return results[0].get("status") if results else None
+    for obj in _json_lines(path):      # feroxbuster asks for the root first and reports it
+        if obj.get("type") == "response" and (urlparse(obj.get("url") or "").path or "/") == "/":
+            return obj.get("status")
+    return None
+
+
 # Map an aggregates-group to its parser. Several tools share a parser-by-format.
 PARSERS = {
     "asnmap": asnmap, "subfinder": subs, "amass": subs, "alterx": subs,

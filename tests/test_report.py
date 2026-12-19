@@ -147,6 +147,27 @@ class TestV15Sections(unittest.TestCase):
             _row("info", "a|b @ http://target.com", **{"class": "x", "matched": "http://target.com/p|q"})]))
         self.assertIn("| x | a/b | http://target.com | `/p/q` |", md)
 
+    def test_external_intelligence_is_kept_as_leads(self):
+        rows = [
+            {"kind": "subdomain", "value": "app.example.com", "tools": ["shodan"],
+             "first_seen": 0, "data": {}},
+            {"kind": "service", "value": "203.0.113.10:443", "tools": ["shodan"],
+             "first_seen": 0, "data": {"product": "nginx", "version": "1.2.3"}},
+            {"kind": "dork", "value": "site:example.com filetype:pdf", "tools": ["dorks"],
+             "first_seen": 0, "data": {}},
+            {"kind": "url", "value": "https://app.example.com/doc.pdf", "tools": ["dorks"],
+             "first_seen": 0, "data": {}},
+            {"kind": "code", "value": "acme/x:app/config.py", "tools": ["github-code"],
+             "first_seen": 0, "data": {"url": "https://github.com/acme/x"}},
+        ]
+        md = report.build_markdown(_eng(rows=rows))
+        self.assertIn("## External intelligence (Shodan, Censys, dorks, GitHub code)", md)
+        self.assertIn("app.example.com", md)
+        self.assertIn("| `203.0.113.10:443` | shodan | nginx | 1.2.3 |", md)
+        self.assertIn("site:example.com filetype:pdf", md)
+        self.assertIn("https://app.example.com/doc.pdf", md)
+        self.assertIn("acme/x:app/config.py", md)
+
 
 def _info(label, cls, tags=None, **data):
     # a real informational row as the parser stores it since 13 Dec

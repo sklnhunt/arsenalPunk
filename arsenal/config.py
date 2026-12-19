@@ -66,3 +66,25 @@ def resolve_path(p: str) -> Path:
         return primary
     cwd = Path.cwd() / pp
     return cwd if cwd.exists() else primary
+
+
+def keys_path() -> Path:
+    """Where the external-intelligence API keys live. Outside the repo, like the
+    engagements. ARSENAL_KEYS overrides it (tests, or a key file kept elsewhere)."""
+    override = os.environ.get("ARSENAL_KEYS")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "arsenal" / "keys.yaml"
+
+
+def load_keys() -> dict:
+    """The external-intelligence keys, or an empty mapping when the file is absent.
+    Values are never printed by arsenal; surface.py only asks whether a provider's
+    fields are present and uses them in the request that needs them."""
+    path = keys_path()
+    if not path.exists():
+        return {}
+    keys = _load_yaml(path)
+    if not isinstance(keys, dict):
+        raise ValueError(f"{path} must hold a mapping of provider names to keys")
+    return keys

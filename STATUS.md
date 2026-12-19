@@ -1,6 +1,6 @@
 # Pentest Arsenal — Status & Plan
 
-_As of 13 Dec 2026 · Krunal Savaliya_
+_As of 15 Dec 2026 · Krunal Savaliya_
 
 **This file (`~/pentestArsenal/STATUS.md`, inside the git repo) is the source of truth.**
 All arsenal work happens in WSL. The Desktop folder only holds the Excel tracker, which
@@ -35,9 +35,27 @@ another host is not run, the crawler stays on the hosts it is given, what a find
 extracts is stored by name, a dry run writes nothing, and a redirect is followed only where
 the scope covers — the address it leads to becomes a live host of its own. It is held by
 297 tests and by one run of every stage through the real `arsenal run` on a lab built for
-it (section 5.5). **It has not run on a real site.** And one thing it does not hold: the
-headless crawl is a browser, and it loads what an in-scope page references, on any host
-(section 7). The rest of what 13 Dec found is open, in section 7.1.
+it (section 5.5). Its **crawl and scan** stages have run on a real site since, on Juice Shop
+(section 5.6); **its passive, active and discover stages have not.** And one thing it does
+not hold: the headless crawl is a browser, and it loads what an in-scope page references, on
+any host (section 7). The rest of what 13 Dec found is open, in section 7.1.
+
+**Since the release, in the working tree and not released yet: what a tool reports**
+(section 4.6). A fuzzer refused on the front page is named and not run, instead of
+"+0 paths found"; a name served through a CDN is not port-scanned and nmap is not run on the
+CDN's address; a tool's legend is not an error; an archive source that finds nothing says which
+of its sources did not answer, and one that stored addresses here before and then wrote
+nothing is a warning; gau is asked for every name in scope; and an address whose port does
+not match its scheme can no longer stop the crawl. 319 tests. **None of it has run against a
+real target.** The headless crawl stays as it is (14 Dec).
+
+**On 19 Dec the working tree gained a `surface` stage** — Shodan, Censys, Google dorks and
+GitHub code search, with no traffic to the target — and lost `wpscan` and `graphw00f`
+(section 4.7). The scheduler foundation is in the working tree too: discover now runs
+one task per live host, and the surface APIs have per-run query budgets (section 4.8).
+The working tree now has 369 tests. On 19 Dec the surface stage ran with real Shodan and
+GitHub keys over four scoped subdomains; Censys was skipped for lack of an
+organization_id and the Google dorks were not executed (section 5.7).
 
 ---
 
@@ -57,7 +75,7 @@ API Top 10 / LLM Top 10 / Agentic Top 10. Lives on Windows (edited in Excel); WS
 - **ProjectDiscovery suite** via `pdtm`: subfinder, dnsx, naabu, httpx, katana, nuclei, tlsx,
   alterx, asnmap, urlfinder, interactsh
 - **Recon/scan:** amass (v5), puredns + massdns, gau, waymore, jsluice, ffuf, feroxbuster, arjun,
-  wafw00f, graphw00f, dalfox, nmap, trufflehog, theHarvester 4.11.1, dnsReaper 2.0.3
+  wafw00f, dalfox, nmap, trufflehog, theHarvester 4.11.1, dnsReaper 2.0.3
 - **theHarvester and dnsReaper, where they come from:** theHarvester from its git tag
   (`pipx install git+https://github.com/laramies/theHarvester@4.11.1`: the last release
   that runs on Python 3.12; its `master` needs 3.14 and uv). dnsReaper has no package to
@@ -74,10 +92,14 @@ API Top 10 / LLM Top 10 / Agentic Top 10. Lives on Windows (edited in Excel); WS
 | Stage | Tools |
 | --- | --- |
 | passive | asnmap · subfinder + theHarvester + amass · dnsreaper · gau + waymore + urlfinder · trufflehog (if `github_org` set). The sources run side by side. *Skipped when the target is a private address.* |
+| surface | Shodan + Censys by domain, CIDR and target address · Google dorks (query list; optional API results) · GitHub code search. Built in; no target traffic. Keys in `~/.config/arsenal/keys.yaml` (or `ARSENAL_KEYS`) |
 | active | alterx → puredns · dnsx · naabu → nmap · httpx. Stops with the reason when no name resolves |
 | crawl | katana (headless, seeded from known endpoints) · four jsluice passes over a copy of every script: URLs, bare API paths, methods, secrets |
-| discover | ffuf + feroxbuster · arjun · a directory-listing check · wafw00f · tlsx · graphw00f / wpscan (tech-routed) |
+| discover | ffuf + feroxbuster · arjun · a directory-listing check · wafw00f · tlsx |
 | scan | nuclei (a template set per profile) · dalfox (on every parameterised endpoint) |
+
+**Two tools were removed on 19 Dec 2026:** graphw00f and wpscan — neither
+had a parser, neither was validated on real data, and they are not to be used.
 
 Behaviour that matters when you rely on it:
 
@@ -107,6 +129,13 @@ Behaviour that matters when you rely on it:
 - **`ports` names what naabu scans.** `ports: [3000]` in `scope.yaml` replaces naabu's top 1,000
   (port 3000 is not among them). The list is validated before it reaches a command line; a bad
   one fails the stage with the reason.
+- **A name served through a CDN is not port-scanned.** dnsx's records say which names end their
+  CNAME chain in a CDN's domain, and their address is the CDN's, not the target's. Since 14 Dec
+  naabu is not given them — nor a name that shares one of their addresses — and nmap is not run
+  on those addresses, also for ports an earlier run stored there. httpx still asks the names for
+  web pages: `naabu: 2 name(s) served through a CDN — their address is the CDN's, not the
+  target's — are not port-scanned, and nmap is not run on them: … httpx still asks them for web
+  pages (ports 80,443)`. What the rule does not see is in section 7.
 - **The target itself is always enumerated.** The scope's root domains are added to the active
   stage regardless of what passive sources found.
 - **`--tool` runs one tool inside its stage**, without the rest of it:
@@ -127,11 +156,20 @@ Behaviour that matters when you rely on it:
   theHarvester, 600 s for amass. A tool that hits it is reported like a timeout.
 - **A tool that found nothing is not a tool problem.** `✓ subfinder (31.4s, nothing found)`. Its
   stderr is read for failures: a line that says it is information or a warning is not one (gau
-  logs a missing `~/.gau.toml` on every run), a line with an error in it is (`⚠ waymore: no
+  logs a missing `~/.gau.toml` on every run), a line that explains a notation is not one either
+  (dnsReaper prints its legend on every run), a line with an error in it is (`⚠ waymore: no
   output after 21.2s; stderr → [ ERR ] …`). Exit codes that mean "found something"
   (`ok_exit_codes`, for nuclei and dalfox) are accepted only when output was written.
   `expect_output` is left on asnmap alone, which once wrote an empty file and exited 0; its
-  warning says that nothing to report and a silent failure look the same.
+  warning says that nothing to report and a silent failure look the same. **An archive source
+  that finds nothing says what that is made of**: gau runs with `--verbose` and its line names
+  each of its sources that did not answer — `✓ gau (62.9s, nothing found; 1 source did not
+  answer: alienvault)` — because one that does not answer is not a failure of gau. And a
+  source that has stored addresses in this engagement before and then writes nothing is a
+  warning (`expect_output_once_found`, on gau, waymore and urlfinder): `⚠ gau: wrote nothing
+  in 233.3s, and 46,702 address(es) of this engagement were gau's on an earlier run: it may
+  have been refused by its sources`. From a target it has nothing for, and on a first run,
+  it is `nothing found`.
 - **nuclei counts its own requests.** With `-silent` it reports a target that never answered it
   as a clean scan: no finding, exit 0, nothing said. `-stats` prints a JSON line every few
   seconds, and the last one says how many requests failed. They are named with the findings
@@ -146,6 +184,32 @@ Behaviour that matters when you rely on it:
   subfinder, theHarvester, amass, gau, waymore and urlfinder together, and dnsReaper on the
   names they found. 129 s on testasp.vulnweb.com; the same tools took 200 s one after another
   on 5 Dec, without theHarvester's 125 s.
+- **External intelligence is its own `surface` stage**, after passive and before active:
+  Shodan and Censys by domain, CIDR and target address; Google dork queries (and their
+  in-scope results with a Google key); GitHub code search. It sends no traffic to the
+  target, so `stealth` keeps it. Keys are optional in `~/.config/arsenal/keys.yaml` (or
+  `ARSENAL_KEYS`); a missing key skips that provider; responses cache under
+  `recon/surface/cache/`. **A third party's attribution is not a scope grant:** a
+  hostname passes the scope check, and an address is stored only when the scope already
+  covers it. GitHub hits keep repository and path, never the matched fragment; the
+  report has an *External intelligence* section that labels it as leads.
+- **Discover runs one task per live host.** `arsenal/scheduler.py` runs the host tasks
+  through a dependency-aware scheduler, at most `workers` at once (the profile's
+  `workers`, overridden by `--workers`), never two for the same host. Each worker
+  gets an equal share of the engagement's rate ceiling through a thread-local rate
+  override; one host keeps the full ceiling. If a task fails, the stage's cancel
+  signal is set, other tasks stop before their next tool, and the stage fails. Task
+  starts/finishes are in the store's `tasks`/`events` tables; a dry run writes none.
+- **External APIs are throttled and budgeted.** Shodan one request a second, Censys
+  25 a second, GitHub code search one every six seconds. `limits` in keys.yaml caps
+  queries per run per provider; Censys `tier` sets a conservative default (free and
+  starter 5, search 20, core 50) and caps an explicit budget. Cached responses do not
+  use the budget.
+- **Risky capabilities need approval.** `arsenal/capabilities.py` gives every pipeline
+  tool a risk tier and registers `validate.sqli` outside the pipeline; the approval
+  queue (`arsenal request` → `arsenal approve`) runs it only after a person approves
+  and keeps its command and output under `evidence/`. The target is scope-checked at
+  request and again at approval.
 - **JS is read on a copy, in four passes.** The crawl stage downloads every script once, at the
   engagement's rate, into `recon/js/`, and the passes read the copies: `jsluice urls` for what
   looks like a URL; `jsluice-strings` for every string that is a root-relative path of two or
@@ -179,6 +243,17 @@ Behaviour that matters when you rely on it:
   output keeps everything in `recon/`.
 - **arjun looks for parameters on the front page and then on the parameterised endpoints known
   for that host** (up to 25), under the engagement's rate ceiling.
+- **A fuzzer is not run on a host that refuses it on the front page.** Before ffuf or
+  feroxbuster is given its wordlist, it asks once for the front page with its own client. If
+  that is refused — not a 2xx and not a 3xx — where httpx was not, the fuzzer is not run on that
+  host and says so: `ffuf: not run on host: the target answers its request for the front page
+  with 403, where httpx was answered 200. Every path would read the same, and ffuf's own
+  calibration would report it as 0 paths found`. Until 14 Dec that read `✓ ffuf (+0 paths)`.
+  A dry run makes no request.
+- **An address whose port does not match its scheme is left alone** (`https://host:80/…`,
+  `http://host:443/…`, as the archives spell some): it is not asked for, and its failure is not
+  counted against the host. Three addresses in a row that cannot be fetched stop the crawl
+  only if the host itself has stopped answering.
 - **nmap's port-table name is not a detection.** When no fingerprint matches, nmap names the
   service after the port's registered name (`ppp` for 3000); arsenal stores that as unidentified.
 - **Secrets never enter the store.** trufflehog results are stored as detector + location; so are
@@ -197,9 +272,8 @@ Behaviour that matters when you rely on it:
 - **`arsenal doctor` checks versions.** Each tool in `tools.yaml` carries `validated_with`, the
   version its template and parser were checked against on a real target. doctor reads what is
   installed — from the tool, its pipx package, or the Go module in the binary — and compares;
-  `arsenal run` warns before the first stage when they differ. dnsReaper and graphw00f print no
-  version; graphw00f and wpscan have never been validated; tlsx first read real TLS output on
-  13 Dec and has no pin yet.
+  `arsenal run` warns before the first stage when they differ. dnsReaper prints no version;
+  tlsx first read real TLS output on 13 Dec and has no pin yet.
 - **`arsenal sync` rewrites the tracker in place and keeps the file as it was** beside it as
   `<name>.bak.xlsx`. It changes only the Status and Notes columns of the Recon sheet.
 - **`arsenal burp` feeds the application's own URLs** — the live hosts, the stored URLs that are
@@ -216,8 +290,11 @@ arsenal status | candidates | report | burp [--proxy <url>] [--list] | sync | tr
 ```
 
 `config/tools.yaml` keys per tool: `sends_traffic`, `expect_output`, `ok_exit_codes`, `disabled`,
-`validated_with`, `version_args`, `stats`. `config/profiles.yaml`: `rate`, `threads`, `wordlist`,
-`katana_depth`, `fuzz_depth`, `caps`, `nuclei`.
+`validated_with`, `version_args`, `stats`; since 14 Dec `expect_output_once_found` (a source
+that has stored something here before may not come back empty), `source_failed` (what a
+source says of its own sources that did not answer) and `refusal_check` (the one request
+that decides whether a fuzzer is run). `config/profiles.yaml`: `rate`, `threads`,
+`wordlist`, `katana_depth`, `fuzz_depth`, `caps`, `nuclei`.
 
 ### 1.5 Git repo and tests
 `~/pentestArsenal` is a git repo (branch `main`): code, config/, tests/, README, ROADMAP, this file.
@@ -228,16 +305,20 @@ Tags: `v1.1.0` (as shipped) → `v1.2.0` (scope hardening) → `v1.3.0` (real-da
 its own).
 
 ```bash
-cd ~/pentestArsenal && python3 -m unittest discover -s tests -p 'test_*.py'     # 297 tests
+cd ~/pentestArsenal && python3 -m unittest discover -s tests -p 'test_*.py'     # 369 tests (297 at v1.5.1)
 ```
 
-Parser tests use output shapes taken from the tool versions installed on this machine. Seven run
-real `tools.yaml` commands — jsluice's four passes, dalfox, and xnLinkFinder's — against a
-throwaway local server, so they need no network. `arsenal sync` is tested against a generated
+Parser tests use output shapes taken from the tool versions installed on this machine. Ten run
+real `tools.yaml` commands against a throwaway local server, so they need no network: jsluice's
+four passes, dalfox, xnLinkFinder's, httpx on a redirect, and the fuzzers' front-page check
+with ffuf and feroxbuster. `arsenal sync` is tested against a generated
 workbook with the real tracker's layout, `arsenal burp` against a recording proxy, the stages
 against a real engagement whose runner only renders commands (so the checks are on the commands
 that would run, not on stubs), the listing check against a copy of Juice Shop's listing page, the
 store under four threads, and the version check against made-up binaries and packages.
+The `surface` tests use local API doubles; they need no key and no network.
+The scheduler tests cover dependencies, real concurrency, per-host lanes, failure
+handling and the task/event ledger.
 
 ---
 
@@ -248,8 +329,9 @@ store under four threads, and the version check against made-up binaries and pac
 | `~/pentestArsenal/` (WSL) | Git repo: arsenal code, config, tests, README, this doc |
 | `~/engagements/<name>/` (WSL) | Per-engagement output: scope.yaml, assets.db, recon/, recon/js/ (a copy of every script the crawl read), candidates/, report, logs |
 | `~/engagements/vulnasp/` | First test engagement (testasp.vulnweb.com): all five stages run with `quick`; the passive stage re-run under v1.5 on 11 Dec (section 5.3) |
-| `~/engagements/juice/` | Second test engagement (Juice Shop on `172.24.77.67:3000`). The discover stage was interrupted by the target's restart and finished without repeating the fuzzers (section 5.2); re-run under v1.5 on 11 Dec: the JavaScript passes, the listing check and the scan stage (section 5.3) |
-| `~/engagements/_backup/` | Each engagement as it was under v1.4, before anything v1.5 wrote to it: `vulnasp-before-v1.5.tar.gz`, `juice-before-v1.5.tar.gz` |
+| `~/engagements/juice/` | Second test engagement (Juice Shop on `172.24.77.67:3000`). The discover stage was interrupted by the target's restart and finished without repeating the fuzzers (section 5.2); re-run under v1.5 on 11 Dec: the JavaScript passes, the listing check and the scan stage (section 5.3); under v1.5.1 on 14 Dec: the crawl and the scan (section 5.6) |
+| `~/engagements/honda-stage12/`, `tesla-stage12/` | 19 Dec: passive and surface on two subdomains of each brand, then a bounded active + discover run (sections 5.7–5.8); real Shodan and GitHub keys, Censys skipped without an organization_id |
+| `~/engagements/_backup/` | Each engagement as it was under v1.4, before anything v1.5 wrote to it: `vulnasp-before-v1.5.tar.gz`, `juice-before-v1.5.tar.gz`; and `juice-before-v1.5.1.tar.gz`, before the run of 14 Dec |
 | `~/engagements/honda-survey/` | 13 Dec: the passive survey of a production domain that chose the five hosts of the runs below. Wildcard scope, 10 req/s; 4,260 names, 46,755 archived URLs |
 | `~/engagements/honda-stealth/`, `honda-standard/`, `honda-deep/` | 13 Dec: the three profiles that had never run, on five hosts of that domain (section 5.4). **`honda-standard/recon/nuclei.out` — the tool's own file, which arsenal does not rewrite — holds a key that a nuclei finding extracted.** It is not in that store or report since the same day (section 4.5). Treat the file as sensitive |
 | `~/engagements/_nuclei-templates-no-default-logins/` | A copy of the nuclei templates with `http/default-logins` emptied, made on 13 Dec so that no default-login attempt is made on this target. It is used only when **both** `NUCLEI_TEMPLATES_DIR` and `NUCLEI_TEMPLATES_DIRECTORY` point at it (section 5.4). It is a snapshot: it does not follow `nuclei -update-templates` |
@@ -263,7 +345,10 @@ store under four threads, and the version check against made-up binaries and pac
 
 - `~/.bashrc` prepends `~/.pdtm/go/bin` to PATH (the ProjectDiscovery `httpx` must win over the
   Python package of the same name).
-- `~/.local/bin/graphw00f` wraps the cloned repo; asnmap is authenticated with a PDCP API key.
+- asnmap is authenticated with a PDCP API key.
+- External-intelligence keys live in `~/.config/arsenal/keys.yaml` (or `ARSENAL_KEYS`);
+  `arsenal doctor` reports which are present, never their values. The same file carries
+  `limits` (per-run query budgets) and Censys `tier`. No provider key has been used yet.
 - katana's headless mode needs no system browser: rod downloads Chromium to
   `~/.cache/rod/browser/` on first use (it did, and the crawl ran).
 - trufflehog 3.99.9 lives in `/usr/local/bin` and tries to replace its own binary on every run.
@@ -488,10 +573,132 @@ in neither store nor report.
 version stored an extracted value as it came are redacted; the four reports are written again;
 one finding matched outside the scope is dropped from `honda-deep`'s store.
 
-**What is not claimed.** None of it has run on a real site: the one run of all of it together
-was on a lab made for it. What the headless browser does on its own is not held (section 7).
-A template that leaves the target is found by reading its text. The other three groups of
-section 7.1 are open.
+**What is not claimed.** None of it had run on a real site when it was released: the one
+run of all of it together was on a lab made for it. Its crawl and scan have since
+(section 5.6). What the headless browser does on its own is not held (section 7).
+A template that leaves the target is found by reading its text. Of the other groups of
+section 7.1, one is fixed since, in the working tree (section 4.6), and two are open.
+
+### 4.6 Found on 13 Dec, fixed since v1.5.1 — in the working tree, not released (14–15 Dec)
+
+The first group of section 7.1, *what a tool said and arsenal repeated*. Fixed in the
+working tree; none of it is in a release, and **none of it has run against a real target**.
+
+| Problem | Fix |
+| --- | --- |
+| **A CDN refused a tool, and it read as "nothing found"** (section 3). ffuf asked for 4,751 paths on each of four hosts, and its own calibration turned each answer into no answer: `✓ ffuf (+0 paths)` after 279–324 s | before a fuzzer is given its wordlist, **one request for the front page with the fuzzer's own client** (`refusal_check` in `tools.yaml`: ffuf with a one-empty-line list, `-se -mc all` and no calibration; feroxbuster with a one-word list, `--depth 1 --dont-filter`). Answered with what is not served — not a 2xx and not a 3xx — where httpx was not, the fuzzer is not run on that host: `ffuf: not run on <host>: the target answers its request for the front page with 403, where httpx was answered 200. Every path would read the same, and ffuf's own calibration would report it as 0 paths found`. A dry run makes no request. An answer from an earlier run is not read again — feroxbuster appends to a file that is there, so the file goes first |
+| **A name on a CDN was port-scanned, and nmap ran on the CDN's address.** naabu's `-exclude-cdn` goes by address ranges and did not know an Akamai edge; nmap then ran `-sV -sC` on the edges of three of the five names an engagement was scoped to | **a name whose CNAME chain ends in a CDN's domain is not port-scanned.** dnsx's records in the store say which they are (against a list of CDN suffixes, `_CDN` in `pipeline.py`), and a name that shares one of their addresses goes with them. naabu is not given them; nmap leaves out every port on those addresses, also those an earlier run stored; httpx still asks the names for web pages, on 80 and 443 or on the ports in `scope.yaml`: `naabu: 3 name(s) served through a CDN — their address is the CDN's, not the target's — are not port-scanned, and nmap is not run on them: …` |
+| **A tool's legend read as an error.** dnsReaper prints `[ . = success, + = non-existent domain, x = error (likely rate-limiting)]` on every run: `⚠ dnsreaper: no output` on two profiles | a line that explains a notation is not a failure (`_LEGEND`) |
+| **gau wrote nothing in 233 s and said nothing** — an hour after 181 s had brought 46,702 addresses, and exactly like a domain with nothing archived | gau runs with `--verbose` and **names each of its sources that did not answer** on its line (`source_failed` in `tools.yaml`): `✓ gau (62.9s, nothing found; 1 source did not answer: alienvault)`. And a source that has stored addresses in the engagement before and then writes nothing is a warning (`expect_output_once_found`, on gau, waymore and urlfinder): `⚠ gau: wrote nothing in 233.3s, and 46,702 address(es) of this engagement were gau's on an earlier run: it may have been refused by its sources`. **On a first run it is still `nothing found`**, as it would have been on 13 Dec; what is new there is the line and gau's own log in `activity.log` |
+| **gau was asked for the apex only** — no `--subs`, so it never looked at the names subfinder found | `--subs`. What it brings is scope-filtered like every other source's |
+| **A target was declared down by addresses that were never right.** `https://host:80/…` cannot be fetched, and its SSL error counted as a closed port: `[crawl] STOPPED: … no longer accepts connections`, with nothing wrong with the host | an address whose port does not match its scheme is left out before any request — the crawl's script list, the JS analysis — and the count is said. Three addresses in a row that cannot be fetched end the stage only if the host itself has stopped answering; otherwise `3 address(es) in a row could not be fetched, but host still accepts connections: going on` |
+
+**How it was checked.** 319 tests, against throwaway local servers: the refusal check with
+the real ffuf and the real feroxbuster against a server that answers 403 to one client and
+200 to everybody else — one request from the refused one, which is then not run on its list;
+the real gau through arsenal's runner on a name that is not archived. The CDN rule as a dry
+run, on a copy of the `standard` engagement of 13 Dec, with no traffic to the target: of 5
+names that resolved, 3 behind Akamai, 2 are given to naabu, and of the 10 ports an earlier
+run stored, 8 are on the CDN's addresses and are left out of nmap and of the httpx list. The
+store is unchanged by the dry run, and the copy was removed.
+
+**What is not claimed.** None of it has run against a real target. The refusal check sees a
+refusal that is there from the first request; one that comes after a hundred is not seen. A
+name on a CDN is known by its CNAME chain, and an apex name cannot have one: it is
+recognised only when it shares an address with a name that has. The list of CDNs is a
+constant, and a CDN not on it is not recognised. What gau's sources say on a run that is
+refused has not been seen: on 13 Dec gau did not say, and since then it has run only on
+names with nothing archived.
+
+### 4.7 Added on 19 Dec 2026 — the `surface` stage; wpscan and graphw00f removed
+
+A `surface` stage now sits after `passive` and before `active`: Shodan, Censys, Google
+dorks and GitHub code search, as built-in steps that query third parties and send no
+traffic to the target. Keys are optional, in `~/.config/arsenal/keys.yaml` (or
+`ARSENAL_KEYS`); `arsenal doctor` reports which are present, never their values. The
+dork query list is written to `recon/dorks.txt` even without a search key; with keys
+the result URLs inside the scope are stored. Responses are cached under
+`recon/surface/cache/` so a later run does not spend the same API credits.
+
+The scope rule is unchanged. A hostname from a provider is checked like any other; a
+service/port is stored only when the scope already covers the address (a listed CIDR,
+the target address, or an address arsenal resolved itself), and no third-party
+attribution registers an address. GitHub code hits store the repository and path, not
+the matched fragment.
+
+**Censys uses the Platform API**, authenticated with a Personal Access Token
+(`Authorization: Bearer`); search requires an `organization_id`. Without one the
+provider is skipped (the endpoint returned 403 on 19 Dec). The old API ID/secret remains
+a legacy fallback. The Platform search query uses `host.dns.names` and `host.ip`, and
+its hits are read from `host_v1.resource`.
+
+`graphw00f` and `wpscan` were removed from `config/tools.yaml` and the discover stage:
+neither had a parser, neither was validated on real data, and both are not to be used
+again.
+
+**How it was checked.** 369 tests, including 18 for `surface` against a local API
+double and one for its report section: scope filtering of names and addresses,
+Basic/Bearer auth headers, cache reuse, dry-run silence, missing keys, and that an API
+error never echoes the key. **Not claimed at the time:** no real provider had been
+queried; request shapes and response fields came from documentation. Section 5.7
+records the first real Shodan and GitHub run.
+
+### 4.8 Added on 19 Dec 2026 — scheduler foundation; discover in parallel; API budgets
+
+A dependency-aware scheduler (`arsenal/scheduler.py`) now runs the per-host work of
+content discovery. It runs one task per live host, at most `workers` at once (the
+profile's `workers`, overridden by `--workers`), never two tasks for the same host,
+records task starts/finishes in the store's new `tasks` and `events` tables, and stops
+starting new tasks when one fails. A task that raises (a target that stopped answering)
+sets the stage's cancel signal; the other tasks check it before their next tool. A dry
+run writes no task rows. Stage-level resume is unchanged.
+
+Each worker gets an equal share of the engagement's rate ceiling through a thread-local
+rate override (`rate // workers`), so parallel hosts do not multiply traffic; one host
+keeps the full ceiling. The profile's `workers` are 4 for quick and standard, 2 for deep
+and 1 for stealth.
+
+The surface providers now also throttle and budget their API calls: Shodan one request
+a second, Censys 25 a second, GitHub code search one every six seconds; each provider
+has a per-run query budget from `limits` in keys.yaml. Censys `tier` supplies a
+conservative default (free and starter 5, search 20, core 50) and caps an explicit
+budget. A cached answer does not use the budget.
+
+**How it was checked.** 369 tests, including 12 added here: scheduler dependencies, real
+concurrency, a per-host lane, a failed task stopping new work, cycle refusal, the
+task/event ledger, a failed task recorded, Shodan query budget, Censys tier/limits, and
+parallel discover splitting the rate on a dry run, plus two from the 19 Dec run: a
+Censys PAT without an organization_id is skipped, and repeated provider matches are
+counted once. **Not claimed:** parallel discover
+had not run on a real engagement with two or more live hosts when this batch was
+written (section 5.8 records the bounded run); mid-run cancellation is still tested
+only against throwaway hosts. The tier/limits are conservative per-run caps, not a
+model of a Censys credit balance.
+
+### 4.9 Added on 19 Dec 2026 — capability registry, approval queue, GitHub filter
+
+`arsenal/capabilities.py` registers every pipeline tool with its stage, risk tier and
+approval rule, and adds `validate.sqli` — SQLMap detection only — outside the
+automatic pipeline with risk `intrusive` and approval required. `arsenal capabilities`
+lists the registry.
+
+The approval queue (`approvals` table) stores a request's task id, capability,
+target, params, risk, command, status and evidence. `arsenal request` validates the
+target against the scope, records the command and runs nothing. `arsenal approvals`
+lists requests. `arsenal approve` checks the scope again, runs one capability
+through the Runner, writes the command, stdout, stderr and result under
+`evidence/<task-id>/`, and records the task. `arsenal reject` records a rejection.
+The agent layer will call the request path; a person still runs approve. The Runner
+can now capture a capability's whole output for that evidence.
+
+GitHub code search now skips privacy, dataset and documentation paths and prunes
+such rows written by an earlier run; repeated hits count once.
+
+**How it was checked.** 369 tests, including 7 here: capability registry, request
+validation, approval execution, failure recording, rejection, a scope narrowed
+between request and approval, and the Runner's capture. **Not claimed:** SQLMap has
+not run through the approval queue; its command and output shapes are untested
+against a real target, and only one validation capability exists.
 
 ---
 
@@ -636,15 +843,15 @@ emptied — which needs both `NUCLEI_TEMPLATES_DIR` (nuclei's) and `NUCLEI_TEMPL
 (arsenal's) set to it. **Without them, a scan stage on these engagements runs the
 default-login templates.**
 
-What was done by hand, because v1.5.0 could not. Four of the five are fixed since (section 4.5);
-one is still open (section 7.1):
+What was done by hand, because v1.5.0 could not. Four of the five are fixed in v1.5.1
+(section 4.5), the fifth since, in the working tree (section 4.6):
 
 | Why | By hand |
 | --- | --- |
 | The dry run had marked the passive stage `done`, so the real run skipped it | the stage run with `--force` |
 | One malformed archived address (`http://http[[www.…/robots.txt`) crashed the passive stage after waymore's 11 minutes | waymore's output filed without that line, with `Engagement.ingest('waymore', …)`: 1,282,675 dropped, 5,199 kept, 2 min 21 s |
 | `http://` and `https://` of one site stored as two live hosts: 10 for 5 sites | the `http://` rows dropped with `store.rewrite` |
-| Archived addresses with a port that does not match their scheme (`https://host:80/…`) stopped the crawl: `no longer accepts connections` | 67 dropped; the four JS passes then run with `--tool`. **Still open** |
+| Archived addresses with a port that does not match their scheme (`https://host:80/…`) stopped the crawl: `no longer accepts connections` | 67 dropped; the four JS passes then run with `--tool`. **Fixed since, in the working tree** (section 4.6) |
 | The `deep` engagement's crawl listed the scripts of four hosts it is not scoped to | 5,132 of its 5,153 stored URLs dropped during nuclei's run, before dalfox built its targets |
 
 **`stealth`** — the passive sources and httpx; no port scan, no fuzzer, no scanner.
@@ -720,12 +927,98 @@ stage after the first, because there is nothing to show (section 7.1).
 
 The engagement and the lab were removed afterwards.
 
+### 5.6 v1.5.1 on Juice Shop (14 Dec 2026)
+
+The released code — a checkout of the tag, not the working tree — on the engagement of
+section 5.2, whose folder was backed up first (section 2). Two stages: crawl, whose options
+v1.5.1 changed, and scan, to see that a stage that had run under v1.5.0 still does. Profile
+`quick`, rate ceiling 30. Juice Shop answered 200 before and after each. Passive, active and
+discover were not run: the target is a private address (passive is skipped for it), its
+active stage had nothing new to find, and its discover stage is the one under which the
+application restarted on 5 Dec (section 5.2).
+
+| Stage | Outcome |
+| --- | --- |
+| crawl | **katana ran to its 1,800 s ceiling**: `⚠ katana: timed out after 1800s (partial output kept)`, +220 addresses from 1 live host and 69 known endpoints (8 dropped by the scope). What it found is on the one host: the scope held. Then 60 scripts fetched (7 already on disk) and the four JS passes: jsluice +19 URLs (87 out-of-scope dropped), jsluice-strings **+61 endpoints**, jsluice-methods **+26 with their method**, jsluice-secrets 0. The store: 270 URLs, 26 endpoints |
+| scan | nuclei: 17 templates of the `quick` set not run — they send a request to another host. 185.2 s, **13 findings on one host: 1 vuln (medium), 9 info, 3 tech — the same 13 as on 11 Dec** (section 5.3) — and 8 errors on 5,517 requests by nuclei's count. dalfox: 21.4 s, 0 XSS on 7 endpoints. `arsenal run` exited 0 |
+
+**The crawler's options are not what makes it slow.** By hand, on the same 69 starting
+addresses, at the same depth and rate, 150 s each: with the options arsenal ran before
+v1.5.1 (katana's own scope, the root domain) and with those of v1.5.1 (`-fs fqdn -dr`).
+
+| Options | Addresses in 150 s | On the host | Elsewhere (listed, not requested) |
+| --- | --- | --- | --- |
+| before v1.5.1 | 257 | 249 | 8 |
+| v1.5.1 | 240 | 232 | 8 |
+
+196 in both. Neither had finished in 150 s — the real run was still going at 1,800 — and in
+that time the two found about the same. So keeping the crawler to its hosts changes nothing
+that shows on a single-page app: the 1,800 s come from **the 69 addresses it starts from**,
+each one a page load in a headless browser of a single-page app, and not from where it is
+allowed to go. The fix is fewer and better starting addresses (section 7.1). It is not in
+this batch.
+
+### 5.7 First real surface run — two Honda and two Tesla subdomains (19 Dec 2026)
+
+Two fresh engagements. The first run was stages 1 and 2 only; section 5.8 records
+the later active and discover runs on the same two engagements:
+
+- `honda-stage12`: `domain: honda.com`, scope `aichat.honda.com` and
+  `marine.honda.com` (both from the existing Honda engagement)
+- `tesla-stage12`: `domain: tesla.com`, scope `www.tesla.com` and `ir.tesla.com`
+
+Profile `quick`, rate ceiling 30, no active traffic. Real Shodan and GitHub keys were
+used; Censys had no organization_id and the Google dork list had no search key.
+
+| | Honda | Tesla |
+| --- | --- | --- |
+| passive | 2 subdomains, 1 CIDR: subfinder +2 (3,961 out of scope), theHarvester +3 (1,945 dropped), amass +0, gau 0 (wayback did not answer), waymore 0, urlfinder 0 (20,486 dropped), dnsreaper 0 | 2 subdomains, 7 URLs, 3 CIDRs: subfinder +2 (1,432 dropped), theHarvester +9 (742 dropped), amass +0, gau 0 (wayback did not answer), waymore **timed out at 300 s**, urlfinder 0, dnsreaper 0 |
+| surface | Shodan +2 names (421 unique results outside the scope); GitHub 52 hits, all data/doc paths (0 kept after filtering); 22 dork queries written; Censys skipped; Google not run | Shodan +1 name (212 outside); GitHub 271 hits: 88 kept, 183 data/doc paths skipped; 22 dork queries written; Censys skipped; Google not run |
+| candidates | none | params 2, SSRF 2, redirect 1, XSS 1 |
+
+- **Shodan returned no services** for either brand: the addresses it named are outside
+  the engagement — no CIDR is listed and the active stage has not run to resolve the
+  names. The hostnames were in scope; the addresses were not.
+- **Censys Platform search returned 403 without an organization_id.** Censys is now
+  skipped with that reason instead of being reported as a tool problem.
+- **Duplicate matches across queries were counted more than once in the log** (Shodan
+  +200 names for 2 stored; GitHub +66 hits for 52 stored). The store had already
+  deduplicated; the count now deduplicates too. A rerun from the cached responses gave
+  the numbers above.
+- **GitHub code search on an exact subdomain returned mostly unrelated public data.**
+  Privacy-policy, dataset and documentation paths are now skipped, and old rows of
+  that kind are pruned: Honda's 52 were all skipped; Tesla kept 88 of 271.
+- `arsenal run` exited 0 for both after those fixes; 369 tests.
+
+### 5.8 Parallel discover on the two test engagements (19 Dec 2026)
+
+To exercise the scheduler on real hosts, both test scopes were limited to ports
+80/443 and to a nine-word wordlist, then the active stage was run with only
+`dnsx`, `naabu` and `httpx`, and discover with `--workers 2`.
+
+| | Honda | Tesla |
+| --- | --- | --- |
+| active | dnsx +4 records/IPs; both names are behind Akamai (akamaiedge.net), so naabu skipped them; httpx +4 live hosts, then one in-scope redirect (`aichat.honda.com/index.html`) | dnsx +4 records/IPs; both names are behind Akamai; naabu skipped; httpx +4 live hosts, HTTP and HTTPS for each name |
+| discover | 2 live hosts, 2 workers, 15/s each. ffuf refused on `marine.honda.com` (403) and +0 on `aichat`; feroxbuster +1 and +183; arjun 0; tlsx +2 TLS records; no listing among 76 paths | 4 live hosts, 2 workers, 15/s each. ffuf +0 on both; feroxbuster +63 and +38 on `ir.tesla.com`; arjun 0 on 3 URLs; tlsx +4 TLS records; no listing among 59 paths |
+| task ledger | 2 discover tasks, both `done` | 4 discover tasks, all `done` |
+| new candidates | upload 18, admin 2 | upload 7, admin 1 |
+
+The worker log line read `discover: 2 host(s), 2 worker(s), 15/s each` for Honda and
+`discover: 4 host(s), 2 worker(s), 15/s each` for Tesla. Every ffuf, feroxbuster and
+arjun command in `activity.log` carried 15 a second; the scheduler had split the
+30/s ceiling. No host stopped answering during the run, so cancellation on a
+mid-run target-down was not exercised on a real host.
+
+This was bounded on purpose: a nine-word list, two ports, a partial active run and
+no nmap service detection. It shows the parallel path on real hosts, not what
+content discovery would find with a real wordlist.
+
 ---
 
 ## 6. Current progress
 
 - [x] Checklist doc, Excel tracker, WSL toolchain
-- [x] Git repo, tags v1.1.0 → v1.5.1, 297 tests
+- [x] Git repo, tags v1.1.0 → v1.5.1; 297 tests at the tag, 369 in the working tree
 - [x] **Every stage run on two real targets** (quick profile) and validated against real output;
   on Juice Shop the discover stage without a complete feroxbuster run
 - [x] DNS stall fix
@@ -747,10 +1040,36 @@ The engagement and the lab were removed afterwards.
 - [ ] tlsx's pin (`validated_with`), now that its parser has read real output
 - [x] **v1.5.1**: the scope-and-safety half of what the 13 Dec runs found open, and the
   crawler's own scope (section 4.5) — run once through every stage on a lab (section 5.5)
-- [ ] **v1.5.1 on a real site.** On the first such run, look first at the redirect following
-  and at how much the crawler finds now that it is kept to the hosts it is given
-- [ ] The rest of what the 13 Dec runs found open (section 7.1), and holding the headless
-  crawl inside the scope: a fixes release comes before v1.6
+- [x] **v1.5.1's crawl and scan on a real site** (Juice Shop, 14 Dec, section 5.6): the scan
+  as on 11 Dec; the crawl to its ceiling, and the cause found — the starting addresses
+- [ ] **v1.5.1's passive, active and discover stages on a real site.** On the first such run,
+  look first at the redirect following and at the fuzzers' one request for the front page
+- [x] **What a tool reports** — the first group of what the 13 Dec runs found open (section
+  4.6), in the working tree since 14 Dec: **not released, and not run on a real target**
+- [x] **The `surface` stage** — Shodan, Censys, Google dorks, GitHub code search (section
+  4.7), working tree since 19 Dec; tests against local API doubles, and first real
+  Shodan/GitHub run 19 Dec (section 5.7); Censys skipped, Google dorks not executed
+- [x] Removed `wpscan` and `graphw00f` (19 Dec): no parser, never validated, not wanted
+- [x] **Scheduler foundation** — dependency-aware tasks, per-host lanes, task/event
+  ledger, `discover` parallel across hosts with the rate ceiling split, `--workers`
+  (section 4.8); a real two-worker run on Honda/Tesla (section 5.8), bounded to
+  ports 80/443 and a nine-word list
+- [x] Surface API throttles and per-run query budgets, Censys `tier` cap (section 4.8)
+- [x] **First real surface run** (19 Dec, section 5.7): Shodan and GitHub keys on four
+  scoped Honda/Tesla subdomains; Censys skipped without an organization_id, Google
+  dorks not executed
+- [x] Censys without an organization_id is skipped, and duplicate provider matches are
+  counted once — both found by that run; tests now 369
+- [x] **Capability registry and approval queue** (section 4.9): `validate.sqli`
+  request/approve/reject, scope rechecked at approval, evidence captured; tests,
+  **SQLMap has not run through it**
+- [x] GitHub code search skips data/doc paths and prunes old noise rows (section 4.9)
+- [x] **Parallel discover on real hosts** (section 5.8): 2 Honda and 4 Tesla live
+  hosts, two workers, 15/s each
+- [ ] The headless crawl stays as it is (decided 14 Dec): what it loads is not held to the
+  scope (section 7), and it does not finish on a single-page app (section 5.6)
+- [ ] Time and volume, and noise — the other two groups of section 7.1. A fixes release comes
+  before v1.6
 
 ---
 
@@ -762,10 +1081,26 @@ Read this before trusting a "0 findings" or an empty list.
   once each, on 13 Dec, on five hosts of one production domain — all behind one CDN, all
   classic or static sites (section 5.4). `deep` ran on one host that has no parameterised
   endpoint, so its dalfox step was not exercised, and its fuzzers never recursed.
-- **v1.5.1 has run on a lab only** (section 5.5). On the first run on a real site, look first
-  at the redirect following — it is the one that sends a request the earlier code did not:
-  one more to an address a redirect names, in scope, that was not live before — and at how
-  much the crawler still finds, now that it is kept to the hosts it is given.
+- **v1.5.1 has run on a lab, and two of its stages on one real site.** Crawl and scan ran on
+  Juice Shop (section 5.6); **its passive, active and discover stages have not run on a real
+  site since the release** — the redirect following among them: it is the one that sends a
+  request the earlier code did not, one more to an address a redirect names, in scope, that
+  was not live before. **What has changed since (section 4.6) has not run against a real
+  target at all**: 369 tests, the real ffuf and feroxbuster against a throwaway server, and a
+  dry run on a copy of an engagement. On the next real run, look first at the redirect
+  following and at the fuzzers' one request for the front page.
+- **The `surface` stage has one real run: Shodan and GitHub on four Honda/Tesla
+  subdomains (section 5.7).** Censys was skipped without an organization_id and the
+  Google dorks were not executed; their live response shapes have not been seen. A name
+  or address it stores is a lead; the scope check is still arsenal's, not the provider's.
+- **Parallel discover has run on real hosts, but only bounded.** On 19 Dec two Honda and
+  four Tesla live hosts ran with two workers at 15/s each (section 5.8). The scopes were
+  limited to ports 80/443 and a nine-word list, the active stage was partial, and no
+  target went down mid-run: a full fuzz and mid-run cancellation are still unverified.
+- **The approval queue's first capability has not run.** `validate.sqli` is held by tests
+  with a mocked Runner; SQLMap itself, its command and its output have not run through
+  the approval path. The capability registry and approval queue are not an agent: the
+  planner is still to be built.
 - **The headless crawl is a browser, and is not held to the scope in what it loads.** arsenal
   gives it the live hosts only, and since v1.5.1 it navigates nowhere else: its scope is each
   host's own name. But a page's own references are requested wherever they live — a script, a
@@ -774,8 +1109,23 @@ Read this before trusting a "0 findings" or an empty list.
   against it in headless mode: `-dr` holds in plain mode only, and neither it nor the scope
   options changed it on the lab. arsenal cannot see those requests — katana lists an address
   outside its scope without saying it was requested, and says nothing of a redirect followed.
-  On the lab it was one request, to the address a page redirected to. **Holding it would take
-  a filtering proxy in front of the browser: a decision for the next version** (ROADMAP).
+  On the lab it was one request, to the address a page redirected to. Holding it would take
+  a filtering proxy in front of the browser. **Decided on 14 Dec: the crawl stays as it is**
+  (ROADMAP).
+- **The headless crawl does not finish on a single-page app.** On Juice Shop it ran to its
+  1,800 s ceiling while kept to its one host. Its options are not the cause — with the old
+  ones it found about the same in the same time — the 69 addresses it starts from are, each a
+  page load in a headless browser (section 5.6). Until the starting addresses are fewer,
+  expect the ceiling and `1 tool problem(s)` on such a target; what the crawl stores is what
+  it had found by then.
+- **A name on a CDN is known by its CNAME chain** (section 4.6). An apex name cannot have one,
+  and is recognised only when it shares an address with a name that has. The list of CDNs is a
+  constant (`_CDN` in `pipeline.py`), and a CDN not on it is port-scanned as before. httpx's
+  own `-cdn` named none on 13 Dec, not even three names known to be behind Akamai, and is not
+  used. What the rule has been checked on is a dry run of a copy of an engagement of 13 Dec.
+- **A fuzzer is not run on a host that refuses it on the front page** (section 4.6). The
+  check is one request: a refusal that comes after a hundred is not seen, and the fuzzer then
+  runs its list as before.
 - **`rate_limit` is held as an average, not in every second.** nuclei's limiter under `-rl 30`
   gave 26–29 a second on the wire in three local runs, and one ten-second window of 33.2; at
   60, in the lab run, 53 a second and a window of 647 (section 4.5). The other tools' limiters
@@ -800,8 +1150,7 @@ Read this before trusting a "0 findings" or an empty list.
   through a wrapper arsenal does not know has none.
 - **arjun** runs on at most 25 endpoints per host, GET parameters only.
 - **xnLinkFinder is disabled.** Its entry in `tools.yaml` has the reasons and a working command.
-- **Not exercised on real data:** trufflehog (no `github_org` was set), graphw00f (no GraphQL
-  among the five hosts of 13 Dec), wpscan (not installed; no WordPress among them). dnsReaper has
+- **Not exercised on real data:** trufflehog (no `github_org` was set). dnsReaper has
   run only on names with nothing to take over; the shape of a finding comes from an unclaimed
   address made up for the purpose. tlsx's parser read real TLS output for the first time on
   13 Dec (5 records); one run does not set its pin.
@@ -814,25 +1163,15 @@ Read this before trusting a "0 findings" or an empty list.
   target stops answering; on a target that matters, start from a lower `rate_limit`.
 - **The store keeps junk URLs.** The candidate lists and the Burp feed filter them.
 - **Tools update, and a version check is only as good as its pins.** `arsenal doctor` compares
-  what is installed with `validated_with`. Three tools have no pin because they have never run
-  on real output (tlsx, graphw00f, wpscan), and two print no version at all (dnsReaper, graphw00f).
-  tlsx has read real output since (13 Dec); its pin is still to be set.
+  what is installed with `validated_with`. tlsx has no pin because it had not run on real output;
+  it has read real output since (13 Dec), and its pin is still to be set. dnsReaper prints no
+  version at all.
 
 ### 7.1 Found on 13 Dec, and open
 
-The scope-and-safety rows that stood here are fixed (section 4.5). What follows is open, in
-the order proposed for a fixes release.
-
-**What a tool said, and arsenal repeated**
-
-| Problem | Seen on 13 Dec | Proposed |
-| --- | --- | --- |
-| **A CDN refused a tool, and it read as "nothing found"** (section 3) | ffuf: `+0 paths found` on four of the five hosts, after 279–324 s and 4,751 requests on each | before the fuzzers, one calibration request with each tool's own client. A refusal is a sentence — `ffuf: refused by the target on every path` — and the tool is not run |
-| **naabu's `-exclude-cdn` does not know Akamai's edge addresses.** It began a 1,000-port scan of an address that other sites share | the survey; stopped before 400 connections, and `ports: [80, 443]` set in each scope. What nmap then found on the five hosts is the CDN's, not the application's: `AkamaiGHost` on 80 and 443 | skip a name that httpx marks as `cdn`, or scan only the ports httpx saw on it |
-| **A tool's legend read as an error.** dnsReaper prints `[ . = success, + = non-existent domain, x = error (likely rate-limiting)]`; "error" is in the legend | `⚠ dnsreaper: no output` on both profiles | a line that explains a notation is not a failure: `_FAILED_IN` is a list of words |
-| **gau wrote nothing in 233 s and said nothing** | `✓ gau (233.3s, nothing found)` on `standard`; 46,702 URLs in 181 s on `stealth` an hour before | a source that wrote nothing at all is `⚠`, not `nothing found` — as `expect_output` does for asnmap |
-| **gau is asked for the apex only.** Its command has no `--subs`, so it never looks at the names subfinder found | 46,702 URLs, all of `honda.com` and `www` | `--subs`, under the scope filter like every other source |
-| **A target is declared down by addresses that were never right.** `https://host:80/…` cannot be fetched, and its SSL error counts as a closed port | `[crawl] STOPPED: marine.honda.com:80 no longer accepts connections`; nothing was wrong with the host | a port that does not match the scheme is dropped before any request; one origin per live host |
+The scope-and-safety rows that stood here are fixed (section 4.5), and so is the first
+group, *what a tool said and arsenal repeated* (section 4.6, in the working tree). What
+follows is open, in the order proposed for a fixes release.
 
 **Time and volume**
 
@@ -844,8 +1183,8 @@ the order proposed for a fixes release.
 | **A script that answered 404 is asked for again on every run** | the same 56 addresses, in the crawl and again in the JS passes | remember the answer |
 | **Two fuzzers over one wordlist:** ffuf and feroxbuster each ask for the whole list | about 24,000 + 24,000 requests under `standard` and 40,240 under `deep`, for +2 and +7 on one host and nothing on the other four | one fuzzer by default — feroxbuster: it extracts links, and it was answered where ffuf was refused — and the second as an option |
 | **Nothing says how much a run will send before it sends it.** The lists a profile ships with are 63,088 (`standard`) and 119,600 (`deep`) words, per host and per fuzzer, under a 20-minute ceiling per tool | both replaced in `scope.yaml`, by 4,751 and 20,115 words, for a first run on a production target | an estimate per stage before the first request (words × hosts × fuzzers), and a confirmation above a limit |
-| **katana runs to its ceiling:** 1,800 s and it was still going, with about 80 headless-browser processes to its name | `⚠ katana: timed out after 1800s (partial output kept)`: 505 URLs. 1,538 of the addresses it reported were on 26 other hosts of the domain (section 4.5): kept to its hosts since v1.5.1, a run should be far smaller — not measured | a limit on what it follows rather than on the clock, and its browser processes counted and reaped |
-| **nmap is run once per address**, and behind a CDN the address is not the host's: two of the five names shared one address at that moment, and the address two tools resolved the same name to was not the same | 4 runs for 5 hosts; the services are recorded under the CDN's addresses, so they cannot be tied to a host | the open ports of one address are asked once — and a name on a CDN is not port-scanned at all |
+| **katana runs to its ceiling:** 1,800 s and it was still going, with about 80 headless-browser processes to its name. Kept to its hosts since v1.5.1, and it changed nothing on a single-page app: on Juice Shop (14 Dec, section 5.6) it ran to the ceiling again, and with the old options it found about the same in the same time | `⚠ katana: timed out after 1800s (partial output kept)`: 505 URLs on 13 Dec, 1,538 of the addresses it reported on 26 other hosts of the domain (section 4.5); +220 on one host on 14 Dec. The cause is the number of addresses it starts from: 69 on Juice Shop, each a page load in a headless browser | fewer starting addresses — the pages, a cap per host — and a limit on what it follows rather than on the clock; its browser processes counted and reaped |
+| **nmap is run once per address**, and behind a CDN the address is not the host's: two of the five names shared one address at that moment, and the address two tools resolved the same name to was not the same | 4 runs for 5 hosts; the services are recorded under the CDN's addresses, so they cannot be tied to a host. Three of the four were a CDN's edge (section 4.6) | the open ports of one address are asked once. (A name on a CDN is not port-scanned since 14 Dec, section 4.6) |
 | **A template exclusion is an environment variable and a copy of the templates** (section 5.4). Forgetting the variable on this target means default-login attempts | — | `nuclei: exclude:` in `scope.yaml`, passed to nuclei as `-exclude-templates`, and shown by `arsenal status` |
 
 **Noise in what is stored**

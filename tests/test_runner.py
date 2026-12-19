@@ -66,6 +66,11 @@ class TestRunner(unittest.TestCase):
         lines = (self.dir / "activity.log").read_text().strip().splitlines()
         self.assertEqual(len(lines), 4)      # one "started" + one "done" record per run
 
+    def test_capture_keeps_the_whole_output(self):
+        res = self.runner.run("t", "printf hello", {}, capture=True)
+        self.assertEqual(res["stdout"], "hello")
+        self.assertNotIn("stdout", self.runner.run("t", "printf hello", {}))
+
 
 if __name__ == "__main__":
     unittest.main()

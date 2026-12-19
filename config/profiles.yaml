@@ -9,6 +9,18 @@
 # its partial output kept, and a warning says so. It is for tools that can run for
 # an hour on a large target — waymore pages through an archive, amass collects
 # until nothing new arrives — so quick and standard have them and deep does not.
+# The crawler is an exception: it is started once per page, each under `katana_time`
+# seconds, and a page that uses its time keeps what it found without that being a
+# warning; `caps: katana` is then the ceiling for all of its pages together.
+#
+# katana_time: how long the headless crawler is given for one page. On Juice Shop
+# (16 Dec) the front page alone was crawled in 6 s; with a second page the click
+# phases of the two ran on for minutes, and on its own the second page took as long
+# — 186 s for polling addresses. katana's own options did not bound it.
+#
+# workers: how many hosts content discovery works on at once. Each worker is
+# given an equal share of the engagement's rate ceiling (never more than the
+# ceiling itself); `arsenal run --workers N` overrides the profile for one run.
 #
 # nuclei: which templates the scan stage runs on the live hosts — folders under
 # nuclei's templates directory — and which it leaves out. Counted on this machine
@@ -27,9 +39,11 @@
 quick:
   rate: 150
   threads: 40
+  workers: 4
   active_traffic: true
   wordlist: wordlists/OneListForAll/onelistforallmicro.txt
   katana_depth: 2
+  katana_time: 60
   fuzz_depth: 1
   caps: {waymore: 300, gau: 300, urlfinder: 300, amass: 600, theHarvester: 300}
   nuclei:
@@ -39,9 +53,11 @@ quick:
 standard:
   rate: 100
   threads: 25
+  workers: 4
   active_traffic: true
   wordlist: wordlists/SecLists/Discovery/Web-Content/raft-medium-words.txt
   katana_depth: 4
+  katana_time: 60
   fuzz_depth: 2
   caps: {waymore: 900, amass: 900, theHarvester: 600}
   nuclei:
@@ -53,9 +69,11 @@ standard:
 deep:
   rate: 80
   threads: 20
+  workers: 2
   active_traffic: true
   wordlist: wordlists/SecLists/Discovery/Web-Content/raft-large-words.txt
   katana_depth: 5
+  katana_time: 120
   fuzz_depth: 4
   nuclei:
     templates: [http]
@@ -65,9 +83,11 @@ deep:
 stealth:
   rate: 15
   threads: 5
+  workers: 1
   active_traffic: false
   wordlist: wordlists/OneListForAll/onelistforallmicro.txt
   katana_depth: 2
+  katana_time: 60
   fuzz_depth: 1
   caps: {waymore: 300, gau: 300, urlfinder: 300, amass: 600, theHarvester: 300}
   nuclei:
